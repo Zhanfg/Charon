@@ -400,6 +400,16 @@ config SYSVIPC
 	  section 6.4 of the Linux Programmer's Guide, available from
 	  <http://www.tldp.org/guides.html>.
 
+config CHARON_SYSVIPC_TASK_STORAGE
+	bool "Experimental private task storage for System V IPC"
+	depends on SYSVIPC && ARM64_4K_PAGES && GKI_DYNAMIC_TASK_STRUCT_SIZE
+	depends on !ARCH_TASK_STRUCT_ALLOCATOR
+	help
+	  Use an internal extension of each task allocation for System V IPC,
+	  after the runtime-sized task and any vendor-reserved storage.
+	  This is an opt-in Android ARM64 4K compatibility experiment.
+	  Leave this off unless evaluating the isolated control.
+
 config SYSVIPC_SYSCTL
 	bool
 	depends on SYSVIPC

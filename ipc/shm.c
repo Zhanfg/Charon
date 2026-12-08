@@ -29,6 +29,7 @@
 #include <linux/mm.h>
 #include <linux/hugetlb.h>
 #include <linux/shm.h>
+#include <linux/charon_sysvipc_task.h>
 #include <linux/init.h>
 #include <linux/file.h>
 #include <linux/mman.h>
@@ -440,6 +441,13 @@ void shm_destroy_orphaned(struct ipc_namespace *ns)
 	up_write(&shm_ids(ns).rwsem);
 }
 
+#ifdef CONFIG_CHARON_SYSVIPC_TASK_STORAGE
+void shm_init_task(struct task_struct *task)
+{
+	INIT_LIST_HEAD(&charon_task_sysvshm(task).shm_clist);
+}
+#endif
+
 /* Locking assumes this will only be called with task == current */
 void exit_shm(struct task_struct *task)
 {
@@ -449,12 +457,12 @@ void exit_shm(struct task_struct *task)
 
 		task_lock(task);
 
-		if (list_empty(&task->sysvshm.shm_clist)) {
+		if (list_empty(&charon_task_sysvshm(task).shm_clist)) {
 			task_unlock(task);
 			break;
 		}
 
-		shp = list_first_entry(&task->sysvshm.shm_clist, struct shmid_kernel,
+		shp = list_first_entry(&charon_task_sysvshm(task).shm_clist, struct shmid_kernel,
 				shm_clist);
 
 		/*
@@ -792,7 +800,7 @@ static int newseg(struct ipc_namespace *ns, struct ipc_params *params)
 	shp->ns = ns;
 
 	task_lock(current);
-	list_add(&shp->shm_clist, &current->sysvshm.shm_clist);
+	list_add(&shp->shm_clist, &charon_task_sysvshm(current).shm_clist);
 	task_unlock(current);
 
 	/*

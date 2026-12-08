@@ -18,7 +18,11 @@ long do_shmat(int shmid, char __user *shmaddr, int shmflg, unsigned long *addr,
 	      unsigned long shmlba);
 bool is_file_shm_hugepages(struct file *file);
 void exit_shm(struct task_struct *task);
+#ifdef CONFIG_CHARON_SYSVIPC_TASK_STORAGE
+void shm_init_task(struct task_struct *task);
+#else
 #define shm_init_task(task) INIT_LIST_HEAD(&(task)->sysvshm.shm_clist)
+#endif
 #else
 struct sysv_shm {
 	/* empty */

@@ -36,6 +36,7 @@
 #include <linux/personality.h>
 #include <linux/mempolicy.h>
 #include <linux/sem.h>
+#include <linux/charon_sysvipc_task.h>
 #include <linux/file.h>
 #include <linux/fdtable.h>
 #include <linux/iocontext.h>
@@ -182,9 +183,41 @@ void __weak arch_release_task_struct(struct task_struct *tsk)
 #ifndef CONFIG_ARCH_TASK_STRUCT_ALLOCATOR
 static struct kmem_cache *task_struct_cachep;
 
+#ifdef CONFIG_CHARON_SYSVIPC_TASK_STORAGE
+/* The static initial task is not backed by the slab cache. */
+static struct charon_task_ipc init_task_ipc = {
+	.shm.shm_clist = LIST_HEAD_INIT(init_task_ipc.shm.shm_clist),
+};
+
+static size_t charon_task_ipc_start(void)
+{
+	/* arch_task_struct_size includes the full runtime vendor reservation. */
+	return ALIGN((size_t)arch_task_struct_size,
+		     __alignof__(struct charon_task_ipc));
+}
+
+struct charon_task_ipc *charon_task_ipc(struct task_struct *task)
+{
+	if (task == &init_task)
+		return &init_task_ipc;
+	return (struct charon_task_ipc *)((char *)task + charon_task_ipc_start());
+}
+#endif
+
 static inline struct task_struct *alloc_task_struct_node(int node)
 {
-	return kmem_cache_alloc_node(task_struct_cachep, GFP_KERNEL, node);
+	struct task_struct *task = kmem_cache_alloc_node(task_struct_cachep,
+						       GFP_KERNEL, node);
+
+#ifdef CONFIG_CHARON_SYSVIPC_TASK_STORAGE
+	if (task) {
+		struct charon_task_ipc *ipc = charon_task_ipc(task);
+
+		ipc->sem.undo_list = NULL;
+		INIT_LIST_HEAD(&ipc->shm.shm_clist);
+	}
+#endif
+	return task;
 }
 
 static inline void free_task_struct(struct task_struct *tsk)
@@ -1089,11 +1122,17 @@ void __init fork_init(void)
 #endif
 	int align = max_t(int, L1_CACHE_BYTES, ARCH_MIN_TASKALIGN);
 	unsigned long useroffset, usersize;
+	size_t task_cache_size = arch_task_struct_size;
 
+#ifdef CONFIG_CHARON_SYSVIPC_TASK_STORAGE
+	task_cache_size = charon_task_ipc_start() + sizeof(struct charon_task_ipc);
+	pr_info("Charon private SysV IPC storage: vendor padding %s\n",
+		arch_task_struct_size > sizeof(struct task_struct) ? "on" : "off");
+#endif
 	/* create a slab on which task_structs can be allocated */
 	task_struct_whitelist(&useroffset, &usersize);
 	task_struct_cachep = kmem_cache_create_usercopy("task_struct",
-			arch_task_struct_size, align,
+			task_cache_size, align,
 			SLAB_PANIC|SLAB_ACCOUNT,
 			useroffset, usersize, NULL);
 #endif

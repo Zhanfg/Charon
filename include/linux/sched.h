@@ -1076,7 +1076,7 @@ struct task_struct {
 
 	struct nameidata		*nameidata;
 
-#ifdef CONFIG_SYSVIPC
+#if defined(CONFIG_SYSVIPC) && !defined(CONFIG_CHARON_SYSVIPC_TASK_STORAGE)
 	struct sysv_sem			sysvsem;
 	struct sysv_shm			sysvshm;
 #endif
