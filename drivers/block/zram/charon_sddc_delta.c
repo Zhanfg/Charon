@@ -109,14 +109,22 @@ int charon_sddc_encode(const u8 *base, const u8 *page,
 		 */
 		n = runs_encode(scratch, frame + SDDC_HEADER_SIZE, avail);
 		kind = SDDC_XOR_RUNS;
-		if (!n || n + SDDC_HEADER_SIZE >= SDDC_PAGE_SIZE) {
-			if (!codec || !codec->compress)
-				return -ENOSPC;
-			n = avail;
-			if (codec->compress(codec->ctx, scratch,
-					    frame + SDDC_HEADER_SIZE, &n))
-				return -ENOSPC;
-			kind = SDDC_XOR_LZ4KD;
+		/* Avoid codec work for tiny sparse deltas; for larger ones,
+		 * test the codec with a strictly smaller budget. A failed
+		 * attempt may overwrite the sparse bytes, so regenerate.
+		 */
+		if (codec && codec->compress && (!n || n >= 128)) {
+			unsigned int limit = n ? n - 1 : avail;
+			unsigned int trial_len = limit;
+
+			if (!codec->compress(codec->ctx, scratch,
+					     frame + SDDC_HEADER_SIZE, &trial_len) &&
+			    trial_len && trial_len <= limit) {
+				n = trial_len;
+				kind = SDDC_XOR_LZ4KD;
+			} else if (n) {
+				n = runs_encode(scratch, frame + SDDC_HEADER_SIZE, avail);
+			}
 		}
 		if (!n || n > avail || n + SDDC_HEADER_SIZE >= SDDC_PAGE_SIZE)
 			return -ENOSPC;
