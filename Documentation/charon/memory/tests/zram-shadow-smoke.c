@@ -805,6 +805,52 @@ static int close_device(void)
 	return ret;
 }
 
+
+struct meta_bytes {
+	unsigned long long slots, entry, stamp, payload, backing, pool;
+	unsigned long long slab, queue, scratch;
+};
+
+static int read_meta(struct meta_bytes *m)
+{
+	char buf[384], extra;
+
+	if (attr_read("charon_meta_stat", buf, sizeof(buf)))
+		return -1;
+	return sscanf(buf, "slots=%llu entry_bytes=%llu timestamp_bytes_per_slot=%llu "
+		      "table_payload_bytes=%llu table_backing_bytes=%llu pool_backing_bytes=%llu "
+		      "shadow_slab_bytes=%llu shadow_queue_payload_bytes=%llu shadow_scratch_bytes=%llu %c",
+		      &m->slots, &m->entry, &m->stamp, &m->payload, &m->backing,
+		      &m->pool, &m->slab, &m->queue, &m->scratch, &extra) == 9 ? 0 : -1;
+}
+
+static int empty_meta(void)
+{
+	struct meta_bytes m;
+
+	if (read_meta(&m) || m.slots || m.payload || m.backing || m.pool ||
+	    m.slab || m.queue || m.scratch || m.stamp != 8 || m.entry != 24)
+		return -1;
+	return 0;
+}
+
+static int measured_meta(int filled)
+{
+	struct meta_bytes m;
+	struct zram_bytes basic;
+
+	if (read_meta(&m) || mm_bytes(&basic) || m.slots != DEVICE_BYTES / PAGE_BYTES ||
+	    m.entry != 24 || m.stamp != 8 || m.payload != m.slots * m.entry ||
+	    m.backing != (m.payload + PAGE_BYTES - 1) / PAGE_BYTES * PAGE_BYTES ||
+	    m.pool != basic.pool || !!m.pool != !!filled ||
+	    !m.slab || !m.queue || m.queue > m.slab || m.scratch != PAGE_BYTES)
+		return -1;
+	if (filled)
+		printf("CHARON_META_ACCOUNT_PASS table=%llu pool=%llu stamp=%llu slab=%llu queue_subset=%llu scratch=%llu\n",
+		       m.backing, m.pool, m.stamp * m.slots, m.slab, m.queue, m.scratch);
+	return 0;
+}
+
 static int smoke(void)
 {
 	static unsigned char written[PAGE_BYTES] __attribute__((aligned(PAGE_BYTES)));
@@ -833,11 +879,11 @@ static int smoke(void)
 	    attr_read("charon_sddc_shadow", buf, sizeof(buf)) || strcmp(buf, "0\n"))
 		return -1;
 
-	if (attr_write("charon_sddc_shadow", "1") ||
+	if (empty_meta() || attr_write("charon_sddc_shadow", "1") ||
 	    attr_write("disksize", "16777216"))
 		return -1;
 	owned_dev = 1;
-	if (attr_write("charon_sddc_shadow", "0") == 0)
+	if (measured_meta(0) || attr_write("charon_sddc_shadow", "0") == 0)
 		return -1;
 	fd = open(node, O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_DIRECT);
 	if (fd < 0 || fstat(fd, &info) || !S_ISBLK(info.st_mode) ||
@@ -878,6 +924,8 @@ static int smoke(void)
 		}
 	}
 
+	if (measured_meta(1))
+		return -1;
 	if (swap_smoke(NULL)) {
 		fputs("CHARON_SDDC_SWAP_FAIL\n", stderr);
 		return -1;
@@ -890,7 +938,7 @@ static int smoke(void)
 	if (attr_write("reset", "1"))
 		return -1;
 	owned_dev = 0;
-	if (attr_read("initstate", buf, sizeof(buf)) || strcmp(buf, "0\n") ||
+	if (empty_meta() || attr_read("initstate", buf, sizeof(buf)) || strcmp(buf, "0\n") ||
 	    attr_read("charon_sddc_shadow", buf, sizeof(buf)) || strcmp(buf, "0\n") ||
 	    attr_read("charon_sddc_shadow_stat", buf, sizeof(buf)) ||
 	    strcmp(buf, "accepted=0 completed=0 stale=0 failed=0 full=0\n"))

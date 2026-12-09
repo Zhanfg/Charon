@@ -1220,6 +1220,47 @@ static ssize_t mm_stat_show(struct device *dev,
 	return ret;
 }
 
+
+#ifdef CONFIG_ZRAM_CHARON_SDDC_EXPERIMENTAL
+/* Aggregate known backing only: no slot identity or ownership is exported. */
+static ssize_t charon_meta_stat_show(struct device *dev,
+				     struct device_attribute *attr, char *buf)
+{
+	struct zram *zram = dev_to_zram(dev);
+	const size_t entry = sizeof(*zram->table);
+	size_t stamp = 0, shadow_slab = 0, queue = 0, scratch = 0;
+	u64 slots = 0, payload = 0, backing = 0, pool = 0;
+
+#ifdef CONFIG_ZRAM_TRACK_ENTRY_ACTIME
+	stamp = sizeof(zram->table[0].ac_time);
+#endif
+	down_read(&zram->init_lock);
+	if (init_done(zram)) {
+		slots = zram->disksize >> PAGE_SHIFT;
+		payload = slots * entry;
+		backing = round_up(payload, (u64)PAGE_SIZE);
+		pool = (u64)zs_get_total_pages(zram->mem_pool) << PAGE_SHIFT;
+#ifdef CONFIG_ZRAM_CHARON_SDDC_SHADOW
+		if (zram->sddc_shadow) {
+			shadow_slab = ksize(zram->sddc_shadow);
+			queue = sizeof(zram->sddc_shadow->observer.jobs);
+			scratch = PAGE_SIZE;
+		}
+#endif
+	}
+	up_read(&zram->init_lock);
+
+	return sysfs_emit(buf,
+			  "slots=%llu entry_bytes=%zu timestamp_bytes_per_slot=%zu "
+			  "table_payload_bytes=%llu table_backing_bytes=%llu "
+			  "pool_backing_bytes=%llu shadow_slab_bytes=%zu "
+			  "shadow_queue_payload_bytes=%zu shadow_scratch_bytes=%zu\n",
+			  slots, entry, stamp, payload, backing, pool,
+			  shadow_slab, queue, scratch);
+}
+static DEVICE_ATTR_RO(charon_meta_stat);
+#endif
+
 #ifdef CONFIG_ZRAM_WRITEBACK
 #define FOUR_K(x) ((x) * (1 << (PAGE_SHIFT - 12)))
 static ssize_t bd_stat_show(struct device *dev,
@@ -2778,6 +2819,9 @@ static struct attribute *zram_disk_attrs[] = {
 #endif
 	&dev_attr_io_stat.attr,
 	&dev_attr_mm_stat.attr,
+#ifdef CONFIG_ZRAM_CHARON_SDDC_EXPERIMENTAL
+	&dev_attr_charon_meta_stat.attr,
+#endif
 #ifdef CONFIG_ZRAM_WRITEBACK
 	&dev_attr_bd_stat.attr,
 #endif

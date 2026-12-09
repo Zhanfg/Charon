@@ -130,3 +130,17 @@ background work. The existing access time is preserved by age-filtered
 recompression, including successful replacement. The legacy path is unchanged.
 The optional access tracking costs an 8-byte timestamp per slot (plus possible
 layout padding); this experiment must not enable it in the production config.
+
+
+### Read-only backing account (M04I experiment)
+
+`charon_meta_stat` shows allocated slot count, actual compiled entry size,
+the timestamp member size per slot, table payload and page-rounded table backing,
+and zsmalloc backing as seen by `mm_stat`. With shadow active, it also reports
+the allocator-reported shadow slab object size, the embedded queue payload
+(a subset of that slab, not an additional allocation), and one scratch page.
+Before initialization and after reset all device backing values are zero; entry
+and timestamp member sizes still describe the built layout. All values are
+aggregate. This is not a physical-total claim: it excludes allocator bookkeeping,
+workqueue objects, compressor contexts and streams, page tables, and any
+future base pool or record format. No accounting option is on by default.
