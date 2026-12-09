@@ -1268,6 +1268,15 @@ config CRYPTO_LZ4
 
 	  See https://github.com/lz4/lz4 for further information.
 
+config CRYPTO_LZ4KD
+	tristate "LZ4KD compression algorithm (experimental)"
+	depends on ARM64_4K_PAGES
+	select CRYPTO_ALGAPI
+	select LZ4KD_COMPRESS
+	select LZ4KD_DECOMPRESS
+	help
+	  Optional 4 KiB LZ4KD codec. The default ZRAM compressor is unchanged.
+
 config CRYPTO_LZ4HC
 	tristate "LZ4HC"
 	select CRYPTO_ALGAPI
