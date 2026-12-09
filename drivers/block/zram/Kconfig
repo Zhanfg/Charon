@@ -123,3 +123,13 @@ config ZRAM_CHARON_SDDC_SHADOW
 	  reads of ordinary compressed slots. This is a lifecycle
 	  experiment, not an alternate compressor. It does not share pages,
 	  publish delta records, or change the default compressor.
+
+config ZRAM_CHARON_SWAP_OWNER
+	bool "Charon direct swap accounting provenance probe"
+	depends on ZRAM_CHARON_SDDC_SHADOW && ZRAM=y && MEMCG && SWAP
+	default n
+	help
+	  Count synchronous direct ZRAM writes whose anonymous folio was charged
+	  to an exact live non-root cgroup v2 memory CSS. Requires per-device
+	  shadow opt-in. No identity or page data is exposed; this does not tag
+	  slots, share storage, or modify any compressor or protected layout.

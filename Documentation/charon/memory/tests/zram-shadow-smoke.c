@@ -10,6 +10,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/swap.h>
 #include <sys/sysmacros.h>
@@ -202,6 +203,55 @@ out:
 	return ret;
 }
 
+
+#define OWNER_CGROUP "/charon-owner-cg"
+
+static int owned_swap_smoke(dev_t expected)
+{
+	unsigned long long before, after;
+	int moved = 0, mounted = 0, child = 0, ret = -1;
+	char buf[80];
+	struct stat dev;
+
+	if (attr_read("charon_swap_owner_stat", buf, sizeof(buf)) ||
+	    sscanf(buf, "observed=%llu", &before) != 1 || before != 0)
+		return -1; /* Raw disk writes and root-MemCG swap must not count. */
+	if (mkdir(OWNER_CGROUP, 0700))
+		return -1;
+	if (mount("none", OWNER_CGROUP, "cgroup2",
+		  MS_NODEV | MS_NOSUID | MS_NOEXEC, NULL))
+		goto out;
+	mounted = 1;
+	if (write_text(OWNER_CGROUP "/cgroup.subtree_control", "+memory") ||
+	    mkdir(OWNER_CGROUP "/test", 0700))
+		goto out;
+	child = 1;
+	if (write_text(OWNER_CGROUP "/test/cgroup.procs", "0"))
+		goto out;
+	moved = 1;
+
+	fd = open(node, O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_DIRECT);
+	if (fd < 0 || fstat(fd, &dev) || !S_ISBLK(dev.st_mode) ||
+	    dev.st_rdev != expected || swap_smoke())
+		goto out;
+	if (attr_read("charon_swap_owner_stat", buf, sizeof(buf)) ||
+	    sscanf(buf, "observed=%llu", &after) != 1 || after <= before)
+		goto out;
+	ret = 0;
+out:
+	if (moved && write_text(OWNER_CGROUP "/cgroup.procs", "0"))
+		ret = -1;
+	if (child && rmdir(OWNER_CGROUP "/test"))
+		ret = -1;
+	if (mounted && umount(OWNER_CGROUP))
+		ret = -1;
+	if (rmdir(OWNER_CGROUP))
+		ret = -1;
+	if (!ret)
+		puts("CHARON_SDDC_OWNER_PASS");
+	return ret;
+}
+
 static int close_device(void)
 {
 	char num[24];
@@ -301,6 +351,11 @@ static int smoke(void)
 
 	if (swap_smoke()) {
 		fputs("CHARON_SDDC_SWAP_FAIL\n", stderr);
+		return -1;
+	}
+	if (!attr_read("charon_swap_owner_stat", buf, sizeof(buf)) &&
+	    owned_swap_smoke(makedev(maj, min))) {
+		fputs("CHARON_SDDC_OWNER_FAIL\n", stderr);
 		return -1;
 	}
 	if (attr_write("reset", "1"))

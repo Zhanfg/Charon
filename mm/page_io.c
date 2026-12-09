@@ -25,6 +25,7 @@
 #include <linux/sched/task.h>
 #include <linux/delayacct.h>
 #include <linux/zswap.h>
+#include <linux/charon_swap_owner.h>
 #include "swap.h"
 
 #undef CREATE_TRACE_POINTS
@@ -335,6 +336,7 @@ static void swap_writepage_bdev_sync(struct page *page,
 {
 	struct bio_vec bv;
 	struct bio bio;
+	struct charon_swap_owner owner = {};
 	struct folio *folio = page_folio(page);
 
 	bio_init(&bio, sis->bdev, &bv, 1,
@@ -344,11 +346,13 @@ static void swap_writepage_bdev_sync(struct page *page,
 
 	bio_associate_blkg_from_page(&bio, folio);
 	count_swpout_vm_event(folio);
+	charon_swap_owner_begin(&owner, &bio, folio);
 
 	folio_start_writeback(folio);
 	folio_unlock(folio);
 
 	submit_bio_wait(&bio);
+	charon_swap_owner_end(&owner);
 	__end_swap_bio_write(&bio);
 }
 
