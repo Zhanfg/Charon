@@ -855,7 +855,7 @@ static int encrypted_writeback_smoke(dev_t expected)
 	union dm_message m;
 	struct stat st;
 	unsigned long long ram_size, blocks, reads, writes;
-	int ctl = -1, raw = -1, made_mapping = 0, made_node = 0, rc = -1, saved_errno = 0;
+	int ctl = -1, raw = -1, mapped = -1, made_mapping = 0, made_node = 0, rc = -1, saved_errno = 0;
 	const char *stage = "isolation";
 
 	if (!isolated_guest() || swap_active || owned_dev || fd >= 0)
@@ -887,13 +887,17 @@ static int encrypted_writeback_smoke(dev_t expected)
 		goto done;
 	made_node = 1;
 	stage = "zram-attach";
-	if (attr_write("backing_dev", WB_DM_NODE))
+	if (!attr_write("charon_wb_compressed", "1") ||
+	    attr_write("backing_dev", WB_DM_NODE))
 		goto done;
 	owned_dev = 1; /* reset detaches backing even when disksize setup fails */
-	if (attr_write("disksize", "16777216"))
+	if (attr_write("charon_wb_compressed", "1") ||
+	    attr_write("disksize", "16777216"))
 		goto done;
 	fd = open(node, O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_DIRECT);
 	if (fd < 0 || fstat(fd, &st) || !S_ISBLK(st.st_mode) || st.st_rdev != expected)
+		goto done;
+	if (!attr_write("charon_wb_compressed", "0"))
 		goto done;
 	stage = "quota-refusal";
 	recompress_page(wanted, 3);
@@ -917,6 +921,20 @@ static int encrypted_writeback_smoke(dev_t expected)
 	    memcmp(actual, wanted, PAGE_BYTES) ||
 	    bd_numbers(&blocks, &reads, &writes) || blocks != 1 || reads != 1 || writes != 1)
 		goto done;
+	stage = "verified-frame";
+	mapped = open(WB_DM_NODE, O_RDONLY | O_DIRECT | O_NOFOLLOW | O_CLOEXEC);
+	if (mapped < 0 || pread(mapped, actual, PAGE_BYTES, PAGE_BYTES) != PAGE_BYTES ||
+	    memcmp(actual, "ZWC1", 4) || actual[4] != 1 || actual[10] || actual[11])
+		goto done;
+	{
+		size_t length = (size_t)actual[8] | (size_t)actual[9] << 8;
+
+		if (!length || length >= PAGE_BYTES - 16)
+			goto done;
+		for (size_t off = 16 + length; off < PAGE_BYTES; off++)
+			if (actual[off])
+				goto done;
+	}
 	stage = "overwrite-releases-backing";
 	recompress_page(wanted, 17);
 	if (pwrite(fd, wanted, PAGE_BYTES, PAGE_BYTES) != PAGE_BYTES ||
@@ -938,6 +956,8 @@ done:
 		else
 			owned_dev = 0;
 	}
+	if (mapped >= 0 && close(mapped))
+		rc = -1;
 	if (made_mapping) {
 		dm_message_init(&m);
 		if (ioctl(ctl, DM_DEV_REMOVE, &m))
@@ -955,6 +975,7 @@ done:
 		return -1;
 	}
 	puts("CHARON_ENCRYPTED_WRITEBACK_PASS blocks=1 reads=1 writes=1");
+	puts("CHARON_COMPRESSED_WRITEBACK_PASS frame=ZWC1");
 	return 0;
 }
 

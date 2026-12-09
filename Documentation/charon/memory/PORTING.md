@@ -30,3 +30,22 @@ default configuration are otherwise unmodified. The array costs one refcount
 per backing page and is capped at 4 MiB on this experimental path. This is not
 compressed readback and requires independent KUnit, encrypted-guest and
 teardown validation before considering any broader deployment.
+
+
+### M05A single-object framed implementation (research only)
+
+The separately compiled opt-in requires a live, single-target dm-crypt mapping
+at pre-init enablement and before writeback. This is a format and deployment
+check, not a security boundary against a privileged administrator replacing a
+live DM table. No automatic backer is selected. The research guest holds its
+own immutable, disposable encrypted RAM mapping for the entire trial.
+
+A suitable ZRAM pool object is snapshotted under the original slot lock and
+written as one zero-padded 4 KiB block with length, slot identity, codec
+priority and compressed-payload CRC32. After success, only the original slot
+transaction publishes size/priority; zero size remains the legacy raw format.
+The child BIO retains the backing reference while its bounce data is decoded in
+workqueue context. The original BIO completes only after decoding and cleanup.
+This stores one object per physical block, not compression-based block packing.
+The tests are experimental, default off; no persistent disk ABI or live
+replacement of DM backing is supported.

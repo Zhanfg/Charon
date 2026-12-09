@@ -146,6 +146,9 @@ struct zram {
 #ifdef CONFIG_ZRAM_CHARON_WB_LIFETIME
 	refcount_t *wb_refs;
 #endif
+#ifdef CONFIG_ZRAM_CHARON_WB_COMPRESSED
+	bool wb_compressed;
+#endif
 	unsigned long nr_pages;
 #endif
 #ifdef CONFIG_ZRAM_MEMORY_TRACKING

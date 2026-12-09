@@ -115,6 +115,14 @@ config ZRAM_CHARON_WB_LIFETIME
 	  This allocates a bounded refcount array for the backing device. It
 	  does not change the data format or enable compressed writeback.
 
+config ZRAM_CHARON_WB_COMPRESSED
+	bool "Charon encrypted single-object writeback experiment"
+	depends on ZRAM=y && ZRAM_CHARON_WB_LIFETIME && DM_CRYPT=y
+	default n
+	help
+	  Use an explicitly enabled, transient framed representation for suitable
+	  pages on a single-target dm-crypt backing device. Debug research only.
+
 config ZRAM_CHARON_SDDC_KUNIT_TEST
 	bool "Charon SDDC base pool KUnit tests"
 	depends on ZRAM_CHARON_SDDC_EXPERIMENTAL && ZRAM=y && KUNIT=y

@@ -2447,6 +2447,26 @@ out:
 }
 EXPORT_SYMBOL_GPL(dm_get_md);
 
+#ifdef CONFIG_ZRAM_CHARON_WB_COMPRESSED
+/* Internal built-in research check; not an exported or persistent DM contract. */
+bool dm_charon_single_crypt(dev_t dev)
+{
+	struct mapped_device *md = dm_get_md(dev);
+	struct dm_table *table;
+	bool crypt = false;
+	int idx;
+
+	if (!md)
+		return false;
+	table = dm_get_live_table(md, &idx);
+	if (table && table->num_targets == 1)
+		crypt = !strcmp(dm_table_get_target(table, 0)->type->name, "crypt");
+	dm_put_live_table(md, idx);
+	dm_put(md);
+	return crypt;
+}
+#endif
+
 void *dm_get_mdptr(struct mapped_device *md)
 {
 	return md->interface_ptr;

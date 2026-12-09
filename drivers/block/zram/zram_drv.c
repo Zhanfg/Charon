@@ -42,6 +42,10 @@
 #endif
 
 #include "zram_drv.h"
+#ifdef CONFIG_ZRAM_CHARON_WB_COMPRESSED
+#include <linux/device-mapper.h>
+#include "charon_wb_frame.h"
+#endif
 #ifdef CONFIG_ZRAM_CHARON_SDDC_SHADOW
 #include "charon_sddc_observer.h"
 #ifdef CONFIG_ZRAM_CHARON_SDDC_KUNIT_TEST
@@ -484,6 +488,9 @@ static void reset_bdev(struct zram *zram)
 	filp_close(zram->backing_dev, NULL);
 	zram->backing_dev = NULL;
 	zram->bdev = NULL;
+#ifdef CONFIG_ZRAM_CHARON_WB_COMPRESSED
+	zram->wb_compressed = false;
+#endif
 	zram->disk->fops = &zram_devops;
 	kvfree(zram->bitmap);
 	zram->bitmap = NULL;
@@ -639,6 +646,64 @@ out:
 	return err;
 }
 
+
+#ifdef CONFIG_ZRAM_CHARON_WB_COMPRESSED
+static ssize_t charon_wb_compressed_show(struct device *dev,
+					struct device_attribute *attr, char *buf)
+{
+	struct zram *zram = dev_to_zram(dev);
+	bool enabled;
+
+	down_read(&zram->init_lock);
+	enabled = zram->wb_compressed;
+	up_read(&zram->init_lock);
+	return sysfs_emit(buf, "%u\n", enabled);
+}
+
+static ssize_t charon_wb_compressed_store(struct device *dev,
+					 struct device_attribute *attr,
+					 const char *buf, size_t len)
+{
+	struct zram *zram = dev_to_zram(dev);
+	bool enabled;
+	int ret = kstrtobool(buf, &enabled);
+
+	if (ret)
+		return ret;
+	down_write(&zram->init_lock);
+	if (init_done(zram))
+		ret = -EBUSY;
+	else if (enabled && (!zram->bdev || !dm_charon_single_crypt(zram->bdev->bd_dev)))
+		ret = -EOPNOTSUPP;
+	else
+		zram->wb_compressed = enabled;
+	up_write(&zram->init_lock);
+	return ret ? ret : len;
+}
+
+/* Snapshot from zsmalloc under the existing slot lock; no new allocation. */
+static u16 zram_wb_frame_snapshot(struct zram *zram, struct page *page,
+				  u32 index, u8 *priority)
+{
+	u16 length = zram_get_obj_size(zram, index);
+	unsigned long handle = zram_get_handle(zram, index);
+	void *src;
+	u8 *dst;
+
+	if (!handle || zram_test_flag(zram, index, ZRAM_HUGE) ||
+	    !charon_wb_frame_fits(PAGE_SIZE, length))
+		return 0;
+	*priority = zram_get_priority(zram, index);
+	dst = kmap_local_page(page);
+	src = zs_map_object(zram->mem_pool, handle, ZS_MM_RO);
+	memcpy(dst + CHARON_WB_HEADER, src, length);
+	zs_unmap_object(zram->mem_pool, handle);
+	charon_wb_frame_finish(dst, PAGE_SIZE, index, length, *priority);
+	kunmap_local(dst);
+	return length;
+}
+#endif
+
 static unsigned long alloc_block_bdev(struct zram *zram)
 {
 	unsigned long blk_idx = 1;
@@ -676,21 +741,78 @@ struct zram_wb_read_ctx {
 	struct zram *zram;
 	struct bio *parent;
 	unsigned long entry;
+#ifdef CONFIG_ZRAM_CHARON_WB_COMPRESSED
+	struct work_struct work;
+	struct page *bounce;
+	struct page *destination;
+	u32 index;
+	u16 size;
+	u8 priority;
+#endif
 };
+
+static void zram_wb_finish_read(struct zram_wb_read_ctx *ctx, blk_status_t status)
+{
+	struct bio *parent = ctx->parent;
+
+	if (status && !parent->bi_status)
+		parent->bi_status = status;
+#ifdef CONFIG_ZRAM_CHARON_WB_COMPRESSED
+	if (ctx->bounce)
+		__free_page(ctx->bounce);
+#endif
+	free_block_bdev(ctx->zram, ctx->entry);
+	kfree(ctx);
+	bio_endio(parent);
+}
+
+#ifdef CONFIG_ZRAM_CHARON_WB_COMPRESSED
+static void zram_wb_decode_work(struct work_struct *work)
+{
+	struct zram_wb_read_ctx *ctx = container_of(work, struct zram_wb_read_ctx, work);
+	struct zram *zram = ctx->zram;
+	struct zcomp_strm *stream;
+	struct zcomp *comp;
+	const u8 *src;
+	void *dst;
+	int ret;
+
+	src = kmap_local_page(ctx->bounce);
+	ret = charon_wb_frame_verify(src, PAGE_SIZE, ctx->index,
+				     ctx->size, ctx->priority);
+	comp = ctx->priority < ZRAM_MAX_COMPS ? zram->comps[ctx->priority] : NULL;
+	if (!ret && !comp)
+		ret = -EILSEQ;
+	if (!ret) {
+		stream = zcomp_stream_get(comp);
+		dst = kmap_local_page(ctx->destination);
+		ret = zcomp_decompress(stream, src + CHARON_WB_HEADER, ctx->size, dst);
+		kunmap_local(dst);
+		zcomp_stream_put(comp);
+	}
+	kunmap_local(src);
+	if (!ret)
+		flush_dcache_page(ctx->destination);
+	else
+		atomic64_inc(&zram->stats.failed_reads);
+	zram_wb_finish_read(ctx, errno_to_blk_status(ret));
+}
+#endif
 
 /* As with bio_chain(), the original BIO completes after every child. */
 static void zram_wb_read_done(struct bio *bio)
 {
 	struct zram_wb_read_ctx *ctx = bio->bi_private;
-	struct bio *parent = ctx->parent;
+	blk_status_t status = bio->bi_status;
 
-	if (bio->bi_status && !parent->bi_status)
-		parent->bi_status = bio->bi_status;
-
-	free_block_bdev(ctx->zram, ctx->entry);
-	kfree(ctx);
 	bio_put(bio);
-	bio_endio(parent);
+#ifdef CONFIG_ZRAM_CHARON_WB_COMPRESSED
+	if (ctx->bounce && !status) {
+		queue_work(system_unbound_wq, &ctx->work);
+		return;
+	}
+#endif
+	zram_wb_finish_read(ctx, status);
 }
 #else
 static void read_from_bdev_async(struct zram *zram, struct page *page,
@@ -756,6 +878,12 @@ static ssize_t writeback_store(struct device *dev,
 		ret = -ENODEV;
 		goto release_init_lock;
 	}
+#ifdef CONFIG_ZRAM_CHARON_WB_COMPRESSED
+	if (zram->wb_compressed && !dm_charon_single_crypt(zram->bdev->bd_dev)) {
+		ret = -EOPNOTSUPP;
+		goto release_init_lock;
+	}
+#endif
 
 	page = alloc_page(GFP_KERNEL);
 	if (!page) {
@@ -764,6 +892,10 @@ static ssize_t writeback_store(struct device *dev,
 	}
 
 	for (; nr_pages != 0; index++, nr_pages--) {
+#ifdef CONFIG_ZRAM_CHARON_WB_COMPRESSED
+		u16 frame_size = 0;
+		u8 frame_priority = 0;
+#endif
 		spin_lock(&zram->wb_limit_lock);
 		if (zram->wb_limit_enable && !zram->bd_wb_limit) {
 			spin_unlock(&zram->wb_limit_lock);
@@ -806,8 +938,16 @@ static ssize_t writeback_store(struct device *dev,
 		zram_set_flag(zram, index, ZRAM_UNDER_WB);
 		/* Need for hugepage writeback racing */
 		zram_set_flag(zram, index, ZRAM_IDLE);
+#ifdef CONFIG_ZRAM_CHARON_WB_COMPRESSED
+		if (zram->wb_compressed)
+			frame_size = zram_wb_frame_snapshot(zram, page, index, &frame_priority);
+#endif
 		zram_slot_unlock(zram, index);
-		if (zram_read_page(zram, page, index, NULL)) {
+		if (
+#ifdef CONFIG_ZRAM_CHARON_WB_COMPRESSED
+		    !frame_size &&
+#endif
+		    zram_read_page(zram, page, index, NULL)) {
 			zram_slot_lock(zram, index);
 			zram_clear_flag(zram, index, ZRAM_UNDER_WB);
 			zram_clear_flag(zram, index, ZRAM_IDLE);
@@ -864,6 +1004,12 @@ static ssize_t writeback_store(struct device *dev,
 		zram_clear_flag(zram, index, ZRAM_UNDER_WB);
 		zram_set_flag(zram, index, ZRAM_WB);
 		zram_set_element(zram, index, blk_idx);
+#ifdef CONFIG_ZRAM_CHARON_WB_COMPRESSED
+		if (frame_size) {
+			zram_set_obj_size(zram, index, frame_size);
+			zram_set_priority(zram, index, frame_priority);
+		}
+#endif
 		blk_idx = 0;
 		atomic64_inc(&zram->stats.pages_stored);
 		spin_lock(&zram->wb_limit_lock);
@@ -944,6 +1090,20 @@ static int read_from_bdev_pinned(struct zram *zram, struct page *page,
 	ctx->zram = zram;
 	ctx->parent = parent;
 	ctx->entry = entry;
+#ifdef CONFIG_ZRAM_CHARON_WB_COMPRESSED
+	ctx->bounce = NULL;
+	if (ctx->size) {
+		ctx->bounce = alloc_page(GFP_NOIO);
+		if (!ctx->bounce) {
+			free_block_bdev(zram, entry);
+			kfree(ctx);
+			return -ENOMEM;
+		}
+		ctx->destination = page;
+		page = ctx->bounce;
+		INIT_WORK(&ctx->work, zram_wb_decode_work);
+	}
+#endif
 	bio = bio_alloc(zram->bdev, 1, parent->bi_opf, GFP_NOIO);
 	bio->bi_iter.bi_sector = entry * (PAGE_SIZE >> 9);
 	__bio_add_page(bio, page, PAGE_SIZE, 0);
@@ -1858,7 +2018,34 @@ static void zram_wb_reference_test(struct kunit *test)
 }
 #endif
 
+
+#ifdef CONFIG_ZRAM_CHARON_WB_COMPRESSED
+static void zram_wb_frame_test(struct kunit *test)
+{
+	u8 buffer[128];
+	const u16 length = 32;
+
+	memset(buffer, 0xa5, sizeof(buffer));
+	charon_wb_frame_finish(buffer, sizeof(buffer), 12, length, 1);
+	KUNIT_EXPECT_EQ(test, charon_wb_frame_verify(buffer, sizeof(buffer), 12,
+						      length, 1), 0);
+	KUNIT_EXPECT_PTR_EQ(test, memchr_inv(buffer + CHARON_WB_HEADER + length, 0,
+				 sizeof(buffer) - CHARON_WB_HEADER - length), NULL);
+	KUNIT_EXPECT_EQ(test, charon_wb_frame_verify(buffer, sizeof(buffer), 13,
+						      length, 1), -EILSEQ);
+	KUNIT_EXPECT_EQ(test, charon_wb_frame_verify(buffer, sizeof(buffer), 12,
+						      length, 2), -EILSEQ);
+	buffer[CHARON_WB_HEADER] ^= 1;
+	KUNIT_EXPECT_EQ(test, charon_wb_frame_verify(buffer, sizeof(buffer), 12,
+						      length, 1), -EILSEQ);
+	KUNIT_EXPECT_EQ(test, charon_wb_frame_verify(buffer, 16, 12, length, 1), -EILSEQ);
+}
+#endif
+
 static struct kunit_case zram_shadow_cases[] = {
+#ifdef CONFIG_ZRAM_CHARON_WB_COMPRESSED
+	KUNIT_CASE(zram_wb_frame_test),
+#endif
 #ifdef CONFIG_ZRAM_CHARON_WB_LIFETIME
 	KUNIT_CASE(zram_wb_reference_test),
 #endif
@@ -2001,6 +2188,13 @@ retry:
 			kfree(ctx);
 			return -EIO;
 		}
+#ifdef CONFIG_ZRAM_CHARON_WB_COMPRESSED
+		if (ctx) {
+			ctx->size = zram_get_obj_size(zram, index);
+			ctx->index = index;
+			ctx->priority = zram_get_priority(zram, index);
+		}
+#endif
 		zram_slot_unlock(zram, index);
 		ret = read_from_bdev_pinned(zram, page, entry, parent, ctx);
 #else
@@ -2893,6 +3087,9 @@ static DEVICE_ATTR_RW(max_comp_streams);
 static DEVICE_ATTR_RW(comp_algorithm);
 #ifdef CONFIG_ZRAM_WRITEBACK
 static DEVICE_ATTR_RW(backing_dev);
+#ifdef CONFIG_ZRAM_CHARON_WB_COMPRESSED
+static DEVICE_ATTR_RW(charon_wb_compressed);
+#endif
 static DEVICE_ATTR_WO(writeback);
 static DEVICE_ATTR_RW(writeback_limit);
 static DEVICE_ATTR_RW(writeback_limit_enable);
@@ -2954,6 +3151,9 @@ static struct attribute *zram_disk_attrs[] = {
 	&dev_attr_comp_algorithm.attr,
 #ifdef CONFIG_ZRAM_WRITEBACK
 	&dev_attr_backing_dev.attr,
+#ifdef CONFIG_ZRAM_CHARON_WB_COMPRESSED
+	&dev_attr_charon_wb_compressed.attr,
+#endif
 	&dev_attr_writeback.attr,
 	&dev_attr_writeback_limit.attr,
 	&dev_attr_writeback_limit_enable.attr,
