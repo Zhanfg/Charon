@@ -396,6 +396,11 @@ out:
 }
 
 #ifdef CONFIG_ZRAM_WRITEBACK
+#ifdef CONFIG_ZRAM_CHARON_WB_LIFETIME
+/* Cap reference storage to 4 MiB (4 GiB of 4 KiB backing pages). */
+#define ZRAM_WB_RESEARCH_PAGES_MAX (1U << 20)
+#endif
+
 static ssize_t writeback_limit_enable_store(struct device *dev,
 		struct device_attribute *attr, const char *buf, size_t len)
 {
@@ -482,6 +487,10 @@ static void reset_bdev(struct zram *zram)
 	zram->disk->fops = &zram_devops;
 	kvfree(zram->bitmap);
 	zram->bitmap = NULL;
+#ifdef CONFIG_ZRAM_CHARON_WB_LIFETIME
+	kvfree(zram->wb_refs);
+	zram->wb_refs = NULL;
+#endif
 }
 
 static ssize_t backing_dev_show(struct device *dev,
@@ -524,6 +533,9 @@ static ssize_t backing_dev_store(struct device *dev,
 	struct address_space *mapping;
 	unsigned int bitmap_sz;
 	unsigned long nr_pages, *bitmap = NULL;
+#ifdef CONFIG_ZRAM_CHARON_WB_LIFETIME
+	refcount_t *refs;
+#endif
 	struct block_device *bdev = NULL;
 	int err;
 	struct zram *zram = dev_to_zram(dev);
@@ -576,6 +588,12 @@ static ssize_t backing_dev_store(struct device *dev,
 		goto out;
 	}
 
+#ifdef CONFIG_ZRAM_CHARON_WB_LIFETIME
+	if (nr_pages > ZRAM_WB_RESEARCH_PAGES_MAX) {
+		err = -E2BIG;
+		goto out;
+	}
+#endif
 	bitmap_sz = BITS_TO_LONGS(nr_pages) * sizeof(long);
 	bitmap = kvzalloc(bitmap_sz, GFP_KERNEL);
 	if (!bitmap) {
@@ -583,7 +601,17 @@ static ssize_t backing_dev_store(struct device *dev,
 		goto out;
 	}
 
+#ifdef CONFIG_ZRAM_CHARON_WB_LIFETIME
+	refs = kvcalloc(nr_pages, sizeof(*refs), GFP_KERNEL);
+	if (!refs) {
+		err = -ENOMEM;
+		goto out;
+	}
+#endif
 	reset_bdev(zram);
+#ifdef CONFIG_ZRAM_CHARON_WB_LIFETIME
+	zram->wb_refs = refs;
+#endif
 
 	zram->bdev = bdev;
 	zram->backing_dev = backing_dev;
@@ -623,6 +651,9 @@ retry:
 	if (test_and_set_bit(blk_idx, zram->bitmap))
 		goto retry;
 
+#ifdef CONFIG_ZRAM_CHARON_WB_LIFETIME
+	refcount_set(&zram->wb_refs[blk_idx], 1);
+#endif
 	atomic64_inc(&zram->stats.bd_count);
 	return blk_idx;
 }
@@ -631,11 +662,37 @@ static void free_block_bdev(struct zram *zram, unsigned long blk_idx)
 {
 	int was_set;
 
+#ifdef CONFIG_ZRAM_CHARON_WB_LIFETIME
+	if (!refcount_dec_and_test(&zram->wb_refs[blk_idx]))
+		return;
+#endif
 	was_set = test_and_clear_bit(blk_idx, zram->bitmap);
 	WARN_ON_ONCE(!was_set);
 	atomic64_dec(&zram->stats.bd_count);
 }
 
+#ifdef CONFIG_ZRAM_CHARON_WB_LIFETIME
+struct zram_wb_read_ctx {
+	struct zram *zram;
+	struct bio *parent;
+	unsigned long entry;
+};
+
+/* As with bio_chain(), the original BIO completes after every child. */
+static void zram_wb_read_done(struct bio *bio)
+{
+	struct zram_wb_read_ctx *ctx = bio->bi_private;
+	struct bio *parent = ctx->parent;
+
+	if (bio->bi_status && !parent->bi_status)
+		parent->bi_status = bio->bi_status;
+
+	free_block_bdev(ctx->zram, ctx->entry);
+	kfree(ctx);
+	bio_put(bio);
+	bio_endio(parent);
+}
+#else
 static void read_from_bdev_async(struct zram *zram, struct page *page,
 			unsigned long entry, struct bio *parent)
 {
@@ -647,6 +704,7 @@ static void read_from_bdev_async(struct zram *zram, struct page *page,
 	bio_chain(bio, parent);
 	submit_bio(bio);
 }
+#endif
 
 #define PAGE_WB_SIG "page_index="
 
@@ -867,6 +925,35 @@ static int read_from_bdev_sync(struct zram *zram, struct page *page,
 	return work.error;
 }
 
+#ifdef CONFIG_ZRAM_CHARON_WB_LIFETIME
+static int read_from_bdev_pinned(struct zram *zram, struct page *page,
+				unsigned long entry, struct bio *parent,
+				struct zram_wb_read_ctx *ctx)
+{
+	struct bio *bio;
+	int ret;
+
+	atomic64_inc(&zram->stats.bd_reads);
+	if (!parent) {
+		ret = IS_ENABLED(ZRAM_PARTIAL_IO) ?
+			read_from_bdev_sync(zram, page, entry) : -EIO;
+		free_block_bdev(zram, entry);
+		return ret;
+	}
+
+	ctx->zram = zram;
+	ctx->parent = parent;
+	ctx->entry = entry;
+	bio = bio_alloc(zram->bdev, 1, parent->bi_opf, GFP_NOIO);
+	bio->bi_iter.bi_sector = entry * (PAGE_SIZE >> 9);
+	__bio_add_page(bio, page, PAGE_SIZE, 0);
+	bio->bi_private = ctx;
+	bio->bi_end_io = zram_wb_read_done;
+	bio_inc_remaining(parent);
+	submit_bio(bio);
+	return 0;
+}
+#else
 static int read_from_bdev(struct zram *zram, struct page *page,
 			unsigned long entry, struct bio *parent)
 {
@@ -879,6 +966,7 @@ static int read_from_bdev(struct zram *zram, struct page *page,
 	read_from_bdev_async(zram, page, entry, parent);
 	return 0;
 }
+#endif
 #else
 static inline void reset_bdev(struct zram *zram) {};
 static int read_from_bdev(struct zram *zram, struct page *page,
@@ -1747,7 +1835,33 @@ static void zram_recompress_scan_window_test(struct kunit *test)
 }
 #endif
 
+
+#ifdef CONFIG_ZRAM_CHARON_WB_LIFETIME
+static void zram_wb_reference_test(struct kunit *test)
+{
+	DECLARE_BITMAP(bits, 8) = { 0 };
+	refcount_t refs[8];
+	struct zram zram = { .nr_pages = 8, .bitmap = bits, .wb_refs = refs };
+	unsigned long block;
+
+	block = alloc_block_bdev(&zram);
+	KUNIT_ASSERT_EQ(test, block, 1UL);
+	KUNIT_ASSERT_TRUE(test, refcount_inc_not_zero(&refs[block]));
+	KUNIT_EXPECT_EQ(test, refcount_read(&refs[block]), 2U);
+	free_block_bdev(&zram, block);
+	KUNIT_EXPECT_TRUE(test, test_bit(block, bits));
+	KUNIT_EXPECT_EQ(test, atomic64_read(&zram.stats.bd_count), 1LL);
+	free_block_bdev(&zram, block);
+	KUNIT_EXPECT_FALSE(test, test_bit(block, bits));
+	KUNIT_EXPECT_EQ(test, atomic64_read(&zram.stats.bd_count), 0LL);
+	KUNIT_EXPECT_EQ(test, refcount_read(&refs[block]), 0U);
+}
+#endif
+
 static struct kunit_case zram_shadow_cases[] = {
+#ifdef CONFIG_ZRAM_CHARON_WB_LIFETIME
+	KUNIT_CASE(zram_wb_reference_test),
+#endif
 #ifdef CONFIG_ZRAM_MULTI_COMP
 	KUNIT_CASE(zram_recompress_scan_window_test),
 #endif
@@ -1857,13 +1971,39 @@ static int zram_read_page(struct zram *zram, struct page *page, u32 index,
 			  struct bio *parent)
 {
 	int ret;
+#ifdef CONFIG_ZRAM_CHARON_WB_LIFETIME
+	struct zram_wb_read_ctx *ctx = NULL;
+	unsigned long entry;
 
+retry:
+#endif
 	zram_slot_lock(zram, index);
 	if (!zram_test_flag(zram, index, ZRAM_WB)) {
 		/* Slot should be locked through out the function call */
 		ret = zram_read_from_zspool(zram, page, index);
 		zram_slot_unlock(zram, index);
+#ifdef CONFIG_ZRAM_CHARON_WB_LIFETIME
+		kfree(ctx);
+#endif
 	} else {
+#ifdef CONFIG_ZRAM_CHARON_WB_LIFETIME
+		if (parent && !ctx) {
+			zram_slot_unlock(zram, index);
+			ctx = kmalloc(sizeof(*ctx), GFP_NOIO);
+			if (!ctx)
+				return -ENOMEM;
+			goto retry;
+		}
+		entry = zram_get_element(zram, index);
+		if (!entry || entry >= zram->nr_pages ||
+		    !refcount_inc_not_zero(&zram->wb_refs[entry])) {
+			zram_slot_unlock(zram, index);
+			kfree(ctx);
+			return -EIO;
+		}
+		zram_slot_unlock(zram, index);
+		ret = read_from_bdev_pinned(zram, page, entry, parent, ctx);
+#else
 		/*
 		 * The slot should be unlocked before reading from the backing
 		 * device.
@@ -1872,6 +2012,7 @@ static int zram_read_page(struct zram *zram, struct page *page, u32 index,
 
 		ret = read_from_bdev(zram, page, zram_get_element(zram, index),
 				     parent);
+#endif
 	}
 
 	/* Should NEVER happen. Return bio error if it does. */

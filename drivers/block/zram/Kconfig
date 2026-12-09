@@ -106,6 +106,15 @@ config ZRAM_CHARON_SDDC_EXPERIMENTAL
 	  Compile isolated, non-exported delta frame helpers for research.
 	  This does not change the ZRAM data path or select a compressor.
 
+config ZRAM_CHARON_WB_LIFETIME
+	bool "Charon writeback block lifetime experiment"
+	depends on ZRAM_CHARON_SDDC_EXPERIMENTAL && ZRAM_WRITEBACK
+	default n
+	help
+	  Pin a backing block across an in-flight read in research builds.
+	  This allocates a bounded refcount array for the backing device. It
+	  does not change the data format or enable compressed writeback.
+
 config ZRAM_CHARON_SDDC_KUNIT_TEST
 	bool "Charon SDDC base pool KUnit tests"
 	depends on ZRAM_CHARON_SDDC_EXPERIMENTAL && ZRAM=y && KUNIT=y

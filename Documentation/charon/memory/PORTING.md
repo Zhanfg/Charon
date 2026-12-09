@@ -17,3 +17,16 @@ underlying RAM holds ciphertext rather than the original page, readback is
 byte-exact, and overwrite plus reset releases the backing. This proves the
 existing raw writeback path through an encrypted layer, not compressed writeback,
 on-disk packing, device I/O injection, or production encryption configuration.
+
+
+### M05A backing reference prerequisite
+
+The optional research-only lifetime path borrows a backing block while the
+original slot is locked, then keeps that block live until the child I/O completes
+and before delivering the parent completion. Writer-side ownership references
+and borrowed read references share the same array; the bitmap is cleared only
+after the final reference. Existing raw representation, writeback accounting and
+default configuration are otherwise unmodified. The array costs one refcount
+per backing page and is capped at 4 MiB on this experimental path. This is not
+compressed readback and requires independent KUnit, encrypted-guest and
+teardown validation before considering any broader deployment.

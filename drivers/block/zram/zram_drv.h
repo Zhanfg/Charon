@@ -16,6 +16,9 @@
 #define _ZRAM_DRV_H_
 
 #include <linux/rwsem.h>
+#ifdef CONFIG_ZRAM_CHARON_WB_LIFETIME
+#include <linux/refcount.h>
+#endif
 #include <linux/zsmalloc.h>
 #include <linux/crypto.h>
 
@@ -140,6 +143,9 @@ struct zram {
 	u64 bd_wb_limit;
 	struct block_device *bdev;
 	unsigned long *bitmap;
+#ifdef CONFIG_ZRAM_CHARON_WB_LIFETIME
+	refcount_t *wb_refs;
+#endif
 	unsigned long nr_pages;
 #endif
 #ifdef CONFIG_ZRAM_MEMORY_TRACKING
