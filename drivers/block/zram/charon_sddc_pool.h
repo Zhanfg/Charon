@@ -5,6 +5,7 @@
 #include <linux/refcount.h>
 #include <linux/spinlock.h>
 #include <linux/types.h>
+#include "charon_sddc_signature.h"
 
 #define CHARON_SDDC_POOL_MAX 64U
 #define CHARON_SDDC_CANDIDATES 4U
@@ -29,6 +30,15 @@ void charon_sddc_pool_init(struct charon_sddc_pool *pool, size_t limit);
 int charon_sddc_pool_insert(struct charon_sddc_pool *pool, u64 domain,
 			    u32 tag, u32 crc, const u8 *payload,
 			    unsigned int len, struct charon_sddc_base **out);
+int charon_sddc_pool_insert_signed(struct charon_sddc_pool *pool, u64 domain,
+			    u32 tag, u32 crc, const u8 *payload,
+			    unsigned int len, const struct charon_sddc_signature *sig,
+			    struct charon_sddc_base **out);
+unsigned int charon_sddc_pool_ranked(struct charon_sddc_pool *pool,
+				    u64 domain, u32 tag,
+				    const struct charon_sddc_signature *sig,
+				    struct charon_sddc_base **out,
+				    unsigned int max);
 unsigned int charon_sddc_pool_candidates(struct charon_sddc_pool *pool,
 					u64 domain, u32 tag,
 					struct charon_sddc_base **out,

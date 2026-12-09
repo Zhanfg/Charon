@@ -12,6 +12,8 @@ struct charon_sddc_base {
 	refcount_t refs;
 	u64 domain, generation;
 	u32 tag, crc;
+	bool has_signature;
+	struct charon_sddc_signature signature;
 	unsigned int len;
 	size_t charge;
 	u8 payload[];
@@ -44,9 +46,10 @@ void charon_sddc_pool_init(struct charon_sddc_pool *pool, size_t limit)
  * Caller validates that payload decodes exactly to the original full page.
  * Pool retains one reference and returns a separate caller reference.
  */
-int charon_sddc_pool_insert(struct charon_sddc_pool *pool, u64 domain,
+int charon_sddc_pool_insert_signed(struct charon_sddc_pool *pool, u64 domain,
 			    u32 tag, u32 crc, const u8 *payload,
-			    unsigned int len, struct charon_sddc_base **out)
+			    unsigned int len, const struct charon_sddc_signature *sig,
+			    struct charon_sddc_base **out)
 {
 	struct charon_sddc_base *base;
 	unsigned long flags;
@@ -65,6 +68,9 @@ int charon_sddc_pool_insert(struct charon_sddc_pool *pool, u64 domain,
 	base->domain = domain;
 	base->tag = tag;
 	base->crc = crc;
+	base->has_signature = !!sig;
+	if (sig)
+		base->signature = *sig;
 	base->len = len;
 	base->charge = ksize(base);
 	memcpy(base->payload, payload, len);
@@ -89,6 +95,14 @@ int charon_sddc_pool_insert(struct charon_sddc_pool *pool, u64 domain,
 	if (ret)
 		charon_sddc_base_put(base);
 	return ret;
+}
+
+int charon_sddc_pool_insert(struct charon_sddc_pool *pool, u64 domain,
+			    u32 tag, u32 crc, const u8 *payload,
+			    unsigned int len, struct charon_sddc_base **out)
+{
+	return charon_sddc_pool_insert_signed(pool, domain, tag, crc, payload,
+					      len, NULL, out);
 }
 
 /* Tag is only a similarity hint, never an identity proof. The returned
@@ -195,4 +209,54 @@ int charon_sddc_slot_replace(struct charon_sddc_slot_ref *slot,
 	slot->base = new_base;
 	slot->generation++;
 	return 0;
+}
+
+/* Rank by matching positional blocks, tie-break by existing tag and recency.
+ * Fixed bounds: 64 cached objects, 16 blocks each, at most four pins.
+ * Nonmatching or unverified bases cannot enter ranked candidates.
+ */
+unsigned int charon_sddc_pool_ranked(struct charon_sddc_pool *pool,
+				    u64 domain, u32 tag,
+				    const struct charon_sddc_signature *sig,
+				    struct charon_sddc_base **out,
+				    unsigned int max)
+{
+	struct charon_sddc_base *base;
+	unsigned int scores[CHARON_SDDC_CANDIDATES];
+	unsigned int n = 0, i, j, score;
+	unsigned long flags;
+
+	if (!sig || !out || !max)
+		return 0;
+	max = min(max, CHARON_SDDC_CANDIDATES);
+	spin_lock_irqsave(&pool->lock, flags);
+	if (!pool->closed)
+		list_for_each_entry(base, &pool->bases, link) {
+			if (base->domain != domain || !base->has_signature)
+				continue;
+			score = charon_sddc_similarity(sig, &base->signature);
+			/* Initial experimental threshold, not an identity test. */
+			if (score < 8)
+				continue;
+			score = score * 2 + (base->tag == tag);
+			for (i = 0; i < n && scores[i] >= score; i++)
+				;
+			if (i >= max)
+				continue;
+			if (n < max)
+				n++;
+			for (j = n - 1; j > i; j--) {
+				out[j] = out[j - 1];
+				scores[j] = scores[j - 1];
+			}
+			out[i] = base;
+			scores[i] = score;
+		}
+	/* No candidate pin exists until the final ranking is known.
+	 * The pool lock keeps all cache-owned objects alive meanwhile.
+	 */
+	for (i = 0; i < n; i++)
+		charon_sddc_base_get(out[i]);
+	spin_unlock_irqrestore(&pool->lock, flags);
+	return n;
 }

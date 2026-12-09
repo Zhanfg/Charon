@@ -99,6 +99,7 @@ int charon_sddc_lz4kd_admit(struct charon_sddc_pool *pool,
 			     struct charon_sddc_base **out)
 {
 	struct sddc_codec codec;
+	struct charon_sddc_signature sig;
 	int ret;
 
 	if (!out)
@@ -114,9 +115,10 @@ int charon_sddc_lz4kd_admit(struct charon_sddc_pool *pool,
 		return ret;
 	if (memcmp(page, scratch, PAGE_SIZE))
 		return -EIO;
-	return charon_sddc_pool_insert(pool, domain, tag,
+	charon_sddc_signature(page, &sig);
+	return charon_sddc_pool_insert_signed(pool, domain, tag,
 			crc32_le(~0U, page, PAGE_SIZE) ^ ~0U,
-			payload, len, out);
+			payload, len, &sig, out);
 }
 
 static int load_base(struct crypto_comp *tfm, struct charon_sddc_base *base,
@@ -155,6 +157,7 @@ int charon_sddc_lz4kd_select(struct charon_sddc_pool *pool,
 			      u64 *base_generation)
 {
 	struct charon_sddc_base *candidates[CHARON_SDDC_CANDIDATES];
+	struct charon_sddc_signature sig;
 	struct sddc_codec codec;
 	unsigned int n, i, length, best = 0;
 	u64 gen, best_gen = 0;
@@ -173,8 +176,9 @@ int charon_sddc_lz4kd_select(struct charon_sddc_pool *pool,
 	if (ret)
 		return ret;
 
-	n = charon_sddc_pool_candidates(pool, domain, tag, candidates,
-					ARRAY_SIZE(candidates));
+	charon_sddc_signature(page, &sig);
+	n = charon_sddc_pool_ranked(pool, domain, tag, &sig, candidates,
+				    ARRAY_SIZE(candidates));
 	for (i = 0; i < n; i++) {
 		ret = load_base(tfm, candidates[i], raw, &gen);
 		if (ret)

@@ -63,7 +63,35 @@ static void pool_limits(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, charon_sddc_pool_close(&pool), 0);
 }
 
+static void pool_ranked(struct kunit *test)
+{
+	struct charon_sddc_pool pool;
+	struct charon_sddc_base *exact, *near, *other, *found[4];
+	struct charon_sddc_signature a = {}, b = {};
+	unsigned int n;
+	u8 payload = 7;
+
+	b.blocks[0] = 1;
+	charon_sddc_pool_init(&pool, 65536);
+	KUNIT_ASSERT_EQ(test, charon_sddc_pool_insert_signed(&pool, 1, 3, 0, &payload, 1, &a, &exact), 0);
+	KUNIT_ASSERT_EQ(test, charon_sddc_pool_insert_signed(&pool, 1, 3, 0, &payload, 1, &b, &near), 0);
+	KUNIT_ASSERT_EQ(test, charon_sddc_pool_insert_signed(&pool, 2, 3, 0, &payload, 1, &a, &other), 0);
+	n = charon_sddc_pool_ranked(&pool, 1, 3, &a, found, 4);
+	KUNIT_EXPECT_EQ(test, n, 2U);
+	if (n == 2) {
+		KUNIT_EXPECT_PTR_EQ(test, found[0], exact);
+		KUNIT_EXPECT_PTR_EQ(test, found[1], near);
+	}
+	while (n)
+		charon_sddc_base_put(found[--n]);
+	charon_sddc_base_put(exact);
+	charon_sddc_base_put(near);
+	charon_sddc_base_put(other);
+	KUNIT_EXPECT_EQ(test, charon_sddc_pool_close(&pool), 0);
+}
+
 static struct kunit_case pool_cases[] = {
+	KUNIT_CASE(pool_ranked),
 	KUNIT_CASE(pool_lifetime),
 	KUNIT_CASE(pool_limits),
 	{}
