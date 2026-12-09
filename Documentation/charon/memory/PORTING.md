@@ -5,3 +5,15 @@ Target mm/page_io.c uses __swap_writepage(struct page *, ...) rather than the do
 Target get_type_to_scan(lruvec, swappiness, tier_idx) differs from the donor MGLRU signature. Maintain original tier selection and emergency reclaim, default disabled. UKSM may change shared mm layout; do not bypass protected ABI gates.
 ## Compressed writeback
 Pinned ACK source patches 4922a3c and 40d1642 are preserved in upstream/. Current zram_table_entry union handle and ZRAM_WB/ZRAM_UNDER_WB state transitions require explicit compressed length and codec identity across read_from_bdev, writeback_store, zram_free_page and reset. First backport single compressed object readback and zero padding, then separately design multiple-object block packing. Keep immutable SDDC bases resident until no dependent refs; do not persist delta records until a durable validated format exists. Charge physical 4 KiB writes rather than payload bytes. Never publish new backing references until I/O success; stale generations must not replace new slot writes. Exact patch applicability report is patch-audit.json; a successful textual application is not ABI or runtime verification.
+
+
+### M05A acceptance baseline
+
+Before altering the writeback format, run a synthetic-page guest check using a
+fresh dm-crypt target backed only by the guest's disposable RAM disk. Generate
+the key inside the guest; never print it or persist it. Confirm quota refusal
+leaves the original data, native writeback accounts one physical block, the
+underlying RAM holds ciphertext rather than the original page, readback is
+byte-exact, and overwrite plus reset releases the backing. This proves the
+existing raw writeback path through an encrypted layer, not compressed writeback,
+on-disk packing, device I/O injection, or production encryption configuration.

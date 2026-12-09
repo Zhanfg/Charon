@@ -3,7 +3,9 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/dm-ioctl.h>
 #include <linux/fs.h>
+#include <sys/random.h>
 #include <pthread.h>
 #include <signal.h>
 #include <sys/time.h>
@@ -781,6 +783,181 @@ static int age_scan_smoke(dev_t expected)
 	return 0;
 }
 
+
+#define WB_DM_NAME "charon-guest-wb-test"
+#define WB_DM_NODE "/dev/charon-guest-wb-crypt"
+#define WB_RAM_NODE "/dev/ram0"
+
+union dm_message {
+	struct dm_ioctl io;
+	unsigned char data[4096];
+};
+
+static void dm_message_init(union dm_message *m)
+{
+	memset(m, 0, sizeof(*m));
+	m->io.version[0] = DM_VERSION_MAJOR;
+	m->io.data_size = sizeof(*m);
+	m->io.data_start = sizeof(m->io);
+	strcpy(m->io.name, WB_DM_NAME);
+}
+
+static int wb_crypt_load(int ctl)
+{
+	union dm_message m;
+	unsigned char key[64];
+	char hex[2 * sizeof(key) + 1];
+	struct dm_target_spec *spec;
+	char *params;
+	int n, rc;
+
+	if (getrandom(key, sizeof(key), 0) != sizeof(key)) {
+		explicit_bzero(key, sizeof(key));
+		return -1;
+	}
+	for (size_t i = 0; i < sizeof(key); i++)
+		snprintf(hex + 2 * i, 3, "%02x", (unsigned int)key[i]);
+	dm_message_init(&m);
+	m.io.target_count = 1;
+	spec = (void *)(m.data + m.io.data_start);
+	spec->length = 2048; /* only the first 1 MiB of disposable RAM */
+	strcpy(spec->target_type, "crypt");
+	params = (char *)(spec + 1);
+	n = snprintf(params, 256, "aes-xts-plain64 %s 0 1:0 0", hex);
+	explicit_bzero(hex, sizeof(hex));
+	explicit_bzero(key, sizeof(key));
+	if (n < 0 || n >= 256) {
+		explicit_bzero(&m, sizeof(m));
+		return -1;
+	}
+	spec->next = (sizeof(*spec) + (size_t)n + 1 + 7) & ~7U;
+	rc = ioctl(ctl, DM_TABLE_LOAD, &m);
+	explicit_bzero(&m, sizeof(m));
+	return rc;
+}
+
+static int bd_numbers(unsigned long long *blocks, unsigned long long *reads,
+		      unsigned long long *writes)
+{
+	char text[128], extra;
+
+	if (attr_read("bd_stat", text, sizeof(text)))
+		return -1;
+	return sscanf(text, "%llu %llu %llu %c", blocks, reads, writes, &extra) == 3
+		? 0 : -1;
+}
+
+static int encrypted_writeback_smoke(dev_t expected)
+{
+	static unsigned char wanted[PAGE_BYTES] __attribute__((aligned(PAGE_BYTES)));
+	static unsigned char actual[PAGE_BYTES] __attribute__((aligned(PAGE_BYTES)));
+	static unsigned char zero[PAGE_BYTES];
+	union dm_message m;
+	struct stat st;
+	unsigned long long ram_size, blocks, reads, writes;
+	int ctl = -1, raw = -1, made_mapping = 0, made_node = 0, rc = -1, saved_errno = 0;
+	const char *stage = "isolation";
+
+	if (!isolated_guest() || swap_active || owned_dev || fd >= 0)
+		return -1;
+	stage = "ram-device";
+	raw = open(WB_RAM_NODE, O_RDONLY | O_DIRECT | O_NOFOLLOW | O_CLOEXEC);
+	if (raw < 0 || fstat(raw, &st) || !S_ISBLK(st.st_mode) ||
+	    st.st_rdev != makedev(1, 0) || ioctl(raw, BLKGETSIZE64, &ram_size) ||
+	    ram_size < 1024 * 1024)
+		goto done;
+	stage = "mapper-create";
+	ctl = open("/dev/mapper/control", O_RDWR | O_NOFOLLOW | O_CLOEXEC);
+	if (ctl < 0)
+		goto done;
+	dm_message_init(&m);
+	if (ioctl(ctl, DM_DEV_CREATE, &m))
+		goto done;
+	made_mapping = 1;
+	stage = "crypt-table";
+	if (wb_crypt_load(ctl))
+		goto done;
+	stage = "crypt-resume";
+	dm_message_init(&m);
+	if (ioctl(ctl, DM_DEV_SUSPEND, &m) || !m.io.dev ||
+	    !(m.io.flags & DM_ACTIVE_PRESENT_FLAG))
+		goto done;
+	stage = "crypt-node";
+	if (mknod(WB_DM_NODE, S_IFBLK | 0600, (dev_t)m.io.dev))
+		goto done;
+	made_node = 1;
+	stage = "zram-attach";
+	if (attr_write("backing_dev", WB_DM_NODE))
+		goto done;
+	owned_dev = 1; /* reset detaches backing even when disksize setup fails */
+	if (attr_write("disksize", "16777216"))
+		goto done;
+	fd = open(node, O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_DIRECT);
+	if (fd < 0 || fstat(fd, &st) || !S_ISBLK(st.st_mode) || st.st_rdev != expected)
+		goto done;
+	stage = "quota-refusal";
+	recompress_page(wanted, 3);
+	if (pwrite(fd, wanted, PAGE_BYTES, PAGE_BYTES) != PAGE_BYTES ||
+	    attr_write("writeback_limit", "0") || attr_write("writeback_limit_enable", "1"))
+		goto done;
+	if (!attr_write("writeback", "page_index=1") || errno != EIO ||
+	    bd_numbers(&blocks, &reads, &writes) || blocks || reads || writes ||
+	    pread(fd, actual, PAGE_BYTES, PAGE_BYTES) != PAGE_BYTES ||
+	    memcmp(actual, wanted, PAGE_BYTES))
+		goto done;
+	stage = "ciphertext-and-readback";
+	if (attr_write("writeback_limit_enable", "0") ||
+	    attr_write("writeback", "page_index=1") ||
+	    bd_numbers(&blocks, &reads, &writes) || blocks != 1 || reads || writes != 1)
+		goto done;
+	/* 6.6 reserves backing page zero; this scratch device has one write. */
+	if (pread(raw, actual, PAGE_BYTES, PAGE_BYTES) != PAGE_BYTES ||
+	    !memcmp(actual, wanted, PAGE_BYTES) || !memcmp(actual, zero, PAGE_BYTES) ||
+	    pread(fd, actual, PAGE_BYTES, PAGE_BYTES) != PAGE_BYTES ||
+	    memcmp(actual, wanted, PAGE_BYTES) ||
+	    bd_numbers(&blocks, &reads, &writes) || blocks != 1 || reads != 1 || writes != 1)
+		goto done;
+	stage = "overwrite-releases-backing";
+	recompress_page(wanted, 17);
+	if (pwrite(fd, wanted, PAGE_BYTES, PAGE_BYTES) != PAGE_BYTES ||
+	    bd_numbers(&blocks, &reads, &writes) || blocks ||
+	    pread(fd, actual, PAGE_BYTES, PAGE_BYTES) != PAGE_BYTES ||
+	    memcmp(actual, wanted, PAGE_BYTES))
+		goto done;
+	rc = 0;
+done:
+	saved_errno = errno;
+	if (fd >= 0) {
+		if (close(fd))
+			rc = -1;
+		fd = -1;
+	}
+	if (owned_dev) {
+		if (attr_write("reset", "1"))
+			rc = -1;
+		else
+			owned_dev = 0;
+	}
+	if (made_mapping) {
+		dm_message_init(&m);
+		if (ioctl(ctl, DM_DEV_REMOVE, &m))
+			rc = -1;
+	}
+	if (made_node && unlink(WB_DM_NODE))
+		rc = -1;
+	if (ctl >= 0 && close(ctl))
+		rc = -1;
+	if (raw >= 0 && close(raw))
+		rc = -1;
+	if (rc) {
+		fprintf(stderr, "CHARON_ENCRYPTED_WRITEBACK_FAIL stage=%s errno=%d\n",
+			stage, saved_errno);
+		return -1;
+	}
+	puts("CHARON_ENCRYPTED_WRITEBACK_PASS blocks=1 reads=1 writes=1");
+	return 0;
+}
+
 static int close_device(void)
 {
 	char num[24];
@@ -945,7 +1122,8 @@ static int smoke(void)
 		return -1;
 	if (recompress_matrix(makedev(maj, min)) || bounded_scan_smoke(makedev(maj, min)) ||
 	    interrupt_scan_smoke(makedev(maj, min)) ||
-	    age_scan_smoke(makedev(maj, min))) {
+	    age_scan_smoke(makedev(maj, min)) ||
+	    encrypted_writeback_smoke(makedev(maj, min))) {
 		fputs("CHARON_NATIVE_RECOMP_FAIL\n", stderr);
 		return -1;
 	}
