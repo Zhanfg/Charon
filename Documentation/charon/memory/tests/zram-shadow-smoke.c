@@ -4,6 +4,8 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/fs.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdint.h>
@@ -441,6 +443,111 @@ static int recompress_matrix(dev_t expected)
 }
 
 
+
+/* The reader covers target slots; the writer never changes the reader's bytes. */
+struct window_io {
+	atomic_uint reads, writes;
+	atomic_bool stop, failed;
+};
+
+static void *window_reader(void *opaque)
+{
+	struct window_io *io = opaque;
+	unsigned char expected[PAGE_BYTES] __attribute__((aligned(PAGE_BYTES)));
+	unsigned char got[PAGE_BYTES] __attribute__((aligned(PAGE_BYTES)));
+	unsigned int i = 0;
+
+	while (!atomic_load(&io->stop)) {
+		recompress_page(expected, i);
+		if (pread(fd, got, PAGE_BYTES, (off_t)i * PAGE_BYTES) != PAGE_BYTES ||
+		    memcmp(expected, got, PAGE_BYTES)) {
+			atomic_store(&io->failed, 1);
+			break;
+		}
+		atomic_fetch_add(&io->reads, 1);
+		i = (i + 1) % 256;
+	}
+	return NULL;
+}
+
+static void *window_writer(void *opaque)
+{
+	struct window_io *io = opaque;
+	unsigned char page[PAGE_BYTES] __attribute__((aligned(PAGE_BYTES)));
+	unsigned char got[PAGE_BYTES] __attribute__((aligned(PAGE_BYTES)));
+	unsigned int generation = 0;
+	const off_t offset = 300 * PAGE_BYTES;
+
+	while (!atomic_load(&io->stop)) {
+		recompress_page(page, 300 + (generation++ % 251));
+		if (pwrite(fd, page, PAGE_BYTES, offset) != PAGE_BYTES ||
+		    pread(fd, got, PAGE_BYTES, offset) != PAGE_BYTES ||
+		    memcmp(page, got, PAGE_BYTES)) {
+			atomic_store(&io->failed, 1);
+			break;
+		}
+		atomic_fetch_add(&io->writes, 1);
+	}
+	return NULL;
+}
+
+static int concurrent_scan(void)
+{
+	struct window_io io = { 0 };
+	struct zram_bytes before, after;
+	pthread_t reader, writer;
+	unsigned int reads, writes, during_reads, during_writes;
+	unsigned char page[PAGE_BYTES] __attribute__((aligned(PAGE_BYTES)));
+	int rc = -1, i;
+
+	/* Seed the writer's slot before taking a baseline so logical size is fixed. */
+	recompress_page(page, 300);
+	if (pwrite(fd, page, PAGE_BYTES, 300 * PAGE_BYTES) != PAGE_BYTES ||
+	    mm_bytes(&before) || pthread_create(&reader, NULL, window_reader, &io))
+		return -1;
+	if (pthread_create(&writer, NULL, window_writer, &io)) {
+		atomic_store(&io.stop, 1);
+		pthread_join(reader, NULL);
+		return -1;
+	}
+	for (i = 0; i < 1000 && !atomic_load(&io.failed); i++) {
+		if (atomic_load(&io.reads) >= 8 && atomic_load(&io.writes) >= 8)
+			break;
+		usleep(1000);
+	}
+	reads = atomic_load(&io.reads);
+	writes = atomic_load(&io.writes);
+	if (reads >= 8 && writes >= 8 && !atomic_load(&io.failed)) {
+		for (i = 0; i < 4; i++) {
+			char command[120];
+
+			snprintf(command, sizeof(command),
+				 "type=idle algo=zstd-page charon_scan_start=%d charon_scan_slots=64",
+				 64 * i);
+			if (attr_write("idle", "all") || attr_write("recompress", command))
+				break;
+			/* Bounded yield between windows, not part of the syscall. */
+			usleep(1000);
+		}
+		if (i == 4)
+			rc = 0;
+	}
+	during_reads = atomic_load(&io.reads) - reads;
+	during_writes = atomic_load(&io.writes) - writes;
+	atomic_store(&io.stop, 1);
+	if (pthread_join(reader, NULL))
+		rc = -1;
+	if (pthread_join(writer, NULL))
+		rc = -1;
+	if (rc || atomic_load(&io.failed) || !during_reads || !during_writes ||
+	    mm_bytes(&after) || after.logical != before.logical ||
+	    after.compressed >= before.compressed)
+		return -1;
+	printf("CHARON_RECOMP_CONCURRENT_PASS read_ops=%u write_ops=%u\n",
+	       during_reads, during_writes);
+	return 0;
+}
+
 static int bounded_scan_smoke(dev_t expected)
 {
 	enum { SLOTS = 256 };
@@ -487,6 +594,20 @@ static int bounded_scan_smoke(dev_t expected)
 	snprintf(command, sizeof(command), "%s charon_scan_start=128 charon_scan_slots=128", base);
 	if (attr_write("recompress", command) || mm_bytes(&second) ||
 	    second.compressed >= first.compressed || second.logical != before.logical)
+		return -1;
+	for (i = 0; i < SLOTS; i++) {
+		recompress_page(written, i);
+		if (pread(fd, readback, PAGE_BYTES, i * PAGE_BYTES) != PAGE_BYTES ||
+		    memcmp(written, readback, PAGE_BYTES))
+			return -1;
+	}
+	/* Rewrite the same bytes as fresh LZ4 objects for the concurrent trial. */
+	for (i = 0; i < SLOTS; i++) {
+		recompress_page(written, i);
+		if (pwrite(fd, written, PAGE_BYTES, i * PAGE_BYTES) != PAGE_BYTES)
+			return -1;
+	}
+	if (concurrent_scan())
 		return -1;
 	for (i = 0; i < SLOTS; i++) {
 		recompress_page(written, i);
