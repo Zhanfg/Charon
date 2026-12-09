@@ -260,3 +260,8 @@ unsigned int charon_sddc_pool_ranked(struct charon_sddc_pool *pool,
 	spin_unlock_irqrestore(&pool->lock, flags);
 	return n;
 }
+
+bool charon_sddc_base_matches(const struct charon_sddc_base *base, u64 domain, u64 generation)
+{
+	return base && base->domain == domain && base->generation == generation;
+}

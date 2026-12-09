@@ -57,4 +57,5 @@ int charon_sddc_slot_replace(struct charon_sddc_slot_ref *slot,
 			     u64 expected, u64 domain,
 			     struct charon_sddc_base *new_base,
 			     struct charon_sddc_base **old);
+bool charon_sddc_base_matches(const struct charon_sddc_base *base, u64 domain, u64 generation);
 #endif
