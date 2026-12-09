@@ -35,6 +35,12 @@
 #include <linux/part_stat.h>
 
 #include "zram_drv.h"
+#ifdef CONFIG_ZRAM_CHARON_SDDC_SHADOW
+#include "charon_sddc_observer.h"
+#ifdef CONFIG_ZRAM_CHARON_SDDC_KUNIT_TEST
+#include <kunit/test.h>
+#endif
+#endif
 
 static DEFINE_IDR(zram_index_idr);
 /* idr index must be protected */
@@ -1226,6 +1232,184 @@ static ssize_t debug_stat_show(struct device *dev,
 	return ret;
 }
 
+#ifdef CONFIG_ZRAM_CHARON_SDDC_SHADOW
+/* Bounded per-device state. A bucket collision only drops a sample. */
+#define ZRAM_SHADOW_EPOCHS 256U
+struct zram_sddc_shadow {
+	struct charon_observer observer;
+	struct page *scratch;
+	spinlock_t epoch_lock;
+	u64 epoch[ZRAM_SHADOW_EPOCHS];
+};
+
+static int zram_read_from_zspool(struct zram *zram, struct page *page, u32 index);
+static int zram_shadow_observe(void *owner, const struct charon_observe_job *job);
+
+static u64 zram_shadow_epoch(struct zram_sddc_shadow *s, u32 index, bool advance)
+{
+	unsigned long flags;
+	u64 *epoch = &s->epoch[index % ZRAM_SHADOW_EPOCHS];
+	u64 value;
+
+	spin_lock_irqsave(&s->epoch_lock, flags);
+	/* Saturation disables sampling for this bucket until device reset. */
+	if (advance && *epoch != U64_MAX)
+		++*epoch;
+	value = *epoch;
+	spin_unlock_irqrestore(&s->epoch_lock, flags);
+	return value;
+}
+
+static bool zram_shadow_eligible(struct zram *zram, u32 index)
+{
+	return zram_get_handle(zram, index) &&
+	       !zram_test_flag(zram, index, ZRAM_SAME) &&
+	       !zram_test_flag(zram, index, ZRAM_HUGE) &&
+	       !zram_test_flag(zram, index, ZRAM_WB) &&
+	       !zram_test_flag(zram, index, ZRAM_UNDER_WB);
+}
+
+static void zram_shadow_invalidate(struct zram *zram, u32 index)
+{
+	if (zram->sddc_shadow)
+		zram_shadow_epoch(zram->sddc_shadow, index, true);
+}
+
+/* Called under the existing slot lock after a successful ordinary write. */
+static void zram_shadow_written(struct zram *zram, u32 index)
+{
+	struct zram_sddc_shadow *s = zram->sddc_shadow;
+	struct charon_observe_job job = { .slot = index };
+
+	if (!s || !zram_shadow_eligible(zram, index))
+		return;
+
+	/* Domain zero is unknown, not a shared domain. No base or record is
+	 * created: generic block I/O does not carry trusted page ownership.
+	 */
+	job.generation = zram_shadow_epoch(s, index, false);
+	if (job.generation && job.generation != U64_MAX)
+		charon_observer_submit(&s->observer, &job);
+}
+
+static int zram_shadow_start(struct zram *zram)
+{
+	struct zram_sddc_shadow *s;
+	int ret;
+
+	if (!zram->sddc_shadow_requested)
+		return 0;
+
+	s = kzalloc(sizeof(*s), GFP_NOIO);
+	if (!s)
+		return -ENOMEM;
+	s->scratch = alloc_page(GFP_NOIO | __GFP_ZERO);
+	if (!s->scratch) {
+		kfree(s);
+		return -ENOMEM;
+	}
+	spin_lock_init(&s->epoch_lock);
+	ret = charon_observer_init(&s->observer, zram, zram_shadow_observe);
+	if (ret) {
+		__free_page(s->scratch);
+		kfree(s);
+		return ret;
+	}
+	zram->sddc_shadow = s;
+	return 0;
+}
+
+static void zram_shadow_stop(struct zram *zram)
+{
+	struct zram_sddc_shadow *s = zram->sddc_shadow;
+
+	if (!s)
+		return;
+	/* Caller has quiesced normal I/O; the callback takes no init_lock. */
+	charon_observer_stop(&s->observer);
+	zram->sddc_shadow = NULL;
+	__free_page(s->scratch);
+	kfree(s);
+}
+
+static ssize_t charon_sddc_shadow_show(struct device *dev,
+				       struct device_attribute *attr, char *buf)
+{
+	struct zram *zram = dev_to_zram(dev);
+	bool requested;
+
+	down_read(&zram->init_lock);
+	requested = zram->sddc_shadow_requested;
+	up_read(&zram->init_lock);
+	return sysfs_emit(buf, "%u\n", requested);
+}
+
+static ssize_t charon_sddc_shadow_store(struct device *dev,
+					struct device_attribute *attr,
+					const char *buf, size_t len)
+{
+	struct zram *zram = dev_to_zram(dev);
+	bool requested;
+	int ret;
+
+	ret = kstrtobool(buf, &requested);
+	if (ret)
+		return ret;
+	down_write(&zram->init_lock);
+	if (init_done(zram))
+		ret = -EBUSY;
+	else
+		zram->sddc_shadow_requested = requested;
+	up_write(&zram->init_lock);
+	if (ret)
+		return ret;
+	return len;
+}
+
+static ssize_t charon_sddc_shadow_stat_show(struct device *dev,
+					    struct device_attribute *attr,
+					    char *buf)
+{
+	struct zram *zram = dev_to_zram(dev);
+	struct charon_observer *o;
+	unsigned long flags;
+	u64 accepted, completed, stale, failed, full;
+	ssize_t len;
+
+	down_read(&zram->init_lock);
+	if (!zram->sddc_shadow) {
+		len = sysfs_emit(buf, "accepted=0 completed=0 stale=0 failed=0 full=0\n");
+		goto out;
+	}
+
+	o = &zram->sddc_shadow->observer;
+	spin_lock_irqsave(&o->lock, flags);
+	accepted = o->accepted;
+	completed = o->completed;
+	stale = o->stale;
+	failed = o->failed;
+	full = o->full;
+	spin_unlock_irqrestore(&o->lock, flags);
+	len = sysfs_emit(buf, "accepted=%llu completed=%llu stale=%llu failed=%llu full=%llu\n",
+			 (unsigned long long)accepted, (unsigned long long)completed,
+			 (unsigned long long)stale, (unsigned long long)failed,
+			 (unsigned long long)full);
+out:
+	up_read(&zram->init_lock);
+	return len;
+}
+
+static DEVICE_ATTR(charon_sddc_shadow, 0600, charon_sddc_shadow_show,
+		   charon_sddc_shadow_store);
+static DEVICE_ATTR(charon_sddc_shadow_stat, 0400, charon_sddc_shadow_stat_show,
+		   NULL);
+#else
+static inline void zram_shadow_invalidate(struct zram *zram, u32 index) {}
+static inline void zram_shadow_written(struct zram *zram, u32 index) {}
+static inline int zram_shadow_start(struct zram *zram) { return 0; }
+static inline void zram_shadow_stop(struct zram *zram) {}
+#endif
+
 static DEVICE_ATTR_RO(io_stat);
 static DEVICE_ATTR_RO(mm_stat);
 #ifdef CONFIG_ZRAM_WRITEBACK
@@ -1240,6 +1424,8 @@ static void zram_meta_free(struct zram *zram, u64 disksize)
 
 	if (!zram->table)
 		return;
+
+	zram_shadow_stop(zram);
 
 	/* Free all pages that are still in this zram device */
 	for (index = 0; index < num_pages; index++)
@@ -1279,6 +1465,8 @@ static bool zram_meta_alloc(struct zram *zram, u64 disksize)
 static void zram_free_page(struct zram *zram, size_t index)
 {
 	unsigned long handle;
+
+	zram_shadow_invalidate(zram, index);
 
 #ifdef CONFIG_ZRAM_TRACK_ENTRY_ACTIME
 	zram->table[index].ac_time = 0;
@@ -1328,6 +1516,65 @@ out:
 		~(1UL << ZRAM_LOCK | 1UL << ZRAM_UNDER_WB));
 }
 
+#if defined(CONFIG_ZRAM_CHARON_SDDC_SHADOW) && defined(CONFIG_ZRAM_CHARON_SDDC_KUNIT_TEST)
+static void zram_shadow_epoch_test(struct kunit *test)
+{
+	struct zram_table_entry entry = {};
+	struct zram zram = { .table = &entry };
+	struct zram_sddc_shadow *s;
+
+	s = kunit_kzalloc(test, sizeof(*s), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, s);
+	spin_lock_init(&s->epoch_lock);
+	zram.sddc_shadow = s;
+	KUNIT_EXPECT_EQ(test, zram_shadow_epoch(s, 0, false), 0ULL);
+	zram_slot_lock(&zram, 0);
+	zram_free_page(&zram, 0);
+	zram_slot_unlock(&zram, 0);
+	KUNIT_EXPECT_EQ(test, zram_shadow_epoch(s, 0, false), 1ULL);
+	KUNIT_EXPECT_EQ(test, zram_shadow_epoch(s, 1, false), 0ULL);
+	KUNIT_EXPECT_EQ(test, zram_shadow_epoch(s, ZRAM_SHADOW_EPOCHS, true), 2ULL);
+	KUNIT_EXPECT_EQ(test, zram_shadow_epoch(s, 0, false), 2ULL);
+
+	s->epoch[0] = U64_MAX - 1;
+	KUNIT_EXPECT_EQ(test, zram_shadow_epoch(s, 0, true), U64_MAX);
+	KUNIT_EXPECT_EQ(test, zram_shadow_epoch(s, 0, true), U64_MAX);
+}
+
+static void zram_shadow_state_test(struct kunit *test)
+{
+	struct zram_table_entry entry = {};
+	struct zram zram = { .table = &entry };
+	const enum zram_pageflags excluded[] = {
+		ZRAM_SAME, ZRAM_HUGE, ZRAM_WB, ZRAM_UNDER_WB,
+	};
+	unsigned int i;
+
+	KUNIT_EXPECT_FALSE(test, zram_shadow_eligible(&zram, 0));
+	entry.handle = 1;
+	KUNIT_EXPECT_TRUE(test, zram_shadow_eligible(&zram, 0));
+	entry.flags = BIT(ZRAM_IDLE);
+	KUNIT_EXPECT_TRUE(test, zram_shadow_eligible(&zram, 0));
+	for (i = 0; i < ARRAY_SIZE(excluded); i++) {
+		entry.flags = BIT(excluded[i]);
+		KUNIT_EXPECT_FALSE(test, zram_shadow_eligible(&zram, 0));
+	}
+}
+
+static struct kunit_case zram_shadow_cases[] = {
+	KUNIT_CASE(zram_shadow_epoch_test),
+	KUNIT_CASE(zram_shadow_state_test),
+	{}
+};
+
+static struct kunit_suite zram_shadow_suite = {
+	.name = "charon_zram_shadow",
+	.test_cases = zram_shadow_cases,
+};
+
+kunit_test_suite(zram_shadow_suite);
+#endif
+
 /*
  * Reads (decompresses if needed) a page from zspool (zsmalloc).
  * Corresponding ZRAM slot should be locked.
@@ -1376,6 +1623,46 @@ static int zram_read_from_zspool(struct zram *zram, struct page *page,
 	zs_unmap_object(zram->mem_pool, handle);
 	return ret;
 }
+
+#ifdef CONFIG_ZRAM_CHARON_SDDC_SHADOW
+static int zram_shadow_observe(void *owner, const struct charon_observe_job *job)
+{
+	struct zram *zram = owner;
+	struct zram_sddc_shadow *s = zram->sddc_shadow;
+	u32 index = job->slot;
+	void *scratch;
+	int ret;
+
+	/* The worker lifetime is bounded by zram_meta_free(). Normal I/O
+	 * supplied the index; only a current, memory-resident slot is read.
+	 */
+	if (job->domain || index >= zram->disksize >> PAGE_SHIFT)
+		return -EINVAL;
+
+	zram_slot_lock(zram, index);
+	if (!zram_shadow_eligible(zram, index) ||
+	    job->generation != zram_shadow_epoch(s, index, false)) {
+		zram_slot_unlock(zram, index);
+		return -ESTALE;
+	}
+	ret = zram_read_from_zspool(zram, s->scratch, index);
+	zram_slot_unlock(zram, index);
+
+	/* Ordered work owns one scratch page. Do not expose or retain bytes,
+	 * even if the decoder failed or the slot changed in the meantime.
+	 */
+	scratch = kmap_local_page(s->scratch);
+	memzero_explicit(scratch, PAGE_SIZE);
+	kunmap_local(scratch);
+
+	zram_slot_lock(zram, index);
+	if (!zram_shadow_eligible(zram, index) ||
+	    job->generation != zram_shadow_epoch(s, index, false))
+		ret = -ESTALE;
+	zram_slot_unlock(zram, index);
+	return ret;
+}
+#endif
 
 static int zram_read_page(struct zram *zram, struct page *page, u32 index,
 			  struct bio *parent)
@@ -1551,6 +1838,7 @@ out:
 		zram_set_handle(zram, index, handle);
 		zram_set_obj_size(zram, index, comp_len);
 	}
+	zram_shadow_written(zram, index);
 	zram_slot_unlock(zram, index);
 
 	/* Update stats */
@@ -2035,6 +2323,9 @@ static void zram_reset_device(struct zram *zram)
 	/* I/O operation under all of CPU are done so let's free */
 	zram_meta_free(zram, zram->disksize);
 	zram->disksize = 0;
+#ifdef CONFIG_ZRAM_CHARON_SDDC_SHADOW
+	zram->sddc_shadow_requested = false;
+#endif
 	zram_destroy_comps(zram);
 	memset(&zram->stats, 0, sizeof(zram->stats));
 	reset_bdev(zram);
@@ -2084,6 +2375,9 @@ static ssize_t disksize_store(struct device *dev,
 		zram->comps[prio] = comp;
 		zram->num_active_comps++;
 	}
+	err = zram_shadow_start(zram);
+	if (err)
+		goto out_free_comps;
 	zram->disksize = disksize;
 	set_capacity_and_notify(zram->disk, zram->disksize >> SECTOR_SHIFT);
 	up_write(&zram->init_lock);
@@ -2199,6 +2493,10 @@ static struct attribute *zram_disk_attrs[] = {
 	&dev_attr_bd_stat.attr,
 #endif
 	&dev_attr_debug_stat.attr,
+#ifdef CONFIG_ZRAM_CHARON_SDDC_SHADOW
+	&dev_attr_charon_sddc_shadow.attr,
+	&dev_attr_charon_sddc_shadow_stat.attr,
+#endif
 #ifdef CONFIG_ZRAM_MULTI_COMP
 	&dev_attr_recomp_algorithm.attr,
 	&dev_attr_recompress.attr,

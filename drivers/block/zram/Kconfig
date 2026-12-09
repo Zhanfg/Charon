@@ -113,3 +113,13 @@ config ZRAM_CHARON_SDDC_KUNIT_TEST
 	help
 	  Tests for immutable base lifetime, stale generations, domains and
 	  bounded cache admission. Built-in test configuration only.
+
+config ZRAM_CHARON_SDDC_SHADOW
+	bool "Charon SDDC shadow observation on real slots"
+	depends on ZRAM_CHARON_SDDC_EXPERIMENTAL
+	default n
+	help
+	  Allow per-device, pre-initialization opt-in to bounded background
+	  reads of ordinary compressed slots. This is a lifecycle
+	  experiment, not an alternate compressor. It does not share pages,
+	  publish delta records, or change the default compressor.

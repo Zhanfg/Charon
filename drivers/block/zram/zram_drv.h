@@ -103,9 +103,15 @@ struct zram_stats {
 #define ZRAM_MAX_COMPS	1U
 #endif
 
+struct zram_sddc_shadow;
+
 struct zram {
 	struct zram_table_entry *table;
 	struct zs_pool *mem_pool;
+#ifdef CONFIG_ZRAM_CHARON_SDDC_SHADOW
+	struct zram_sddc_shadow *sddc_shadow;
+	bool sddc_shadow_requested;
+#endif
 	struct zcomp *comps[ZRAM_MAX_COMPS];
 	struct gendisk *disk;
 	/* Prevent concurrent execution of device init */
