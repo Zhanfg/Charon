@@ -7,6 +7,7 @@
 
 #include <linux/init.h>
 #include <linux/module.h>
+#include <linux/mm.h>
 #include <linux/crypto.h>
 #include <linux/vmalloc.h>
 #include <linux/string.h>
@@ -43,7 +44,7 @@ static int lz4kd_compress_crypto(struct crypto_tfm *tfm, const u8 *src, unsigned
 	int ret = 0;
 
 	/* The imported codec supports at most one 4 KiB input block. */
-	if (!slen || slen > 4096)
+	if (slen != PAGE_SIZE)
 		return -EINVAL;
 	ret = lz4kd_encode(ctx->lz4kd_comp_mem, src, dst, slen, *dlen, 0);
 	if (ret < 0)
@@ -70,10 +71,10 @@ static int lz4kd_decompress_crypto(struct crypto_tfm *tfm, const u8 *src, unsign
 {
 	int ret = 0;
 
-	if (!slen)
+	if (!slen || *dlen < PAGE_SIZE)
 		return -EINVAL;
 	if (src[0] == 0xff) {
-		if (slen < 2 || slen - 1 > 4096 || slen - 1 > *dlen)
+		if (slen != PAGE_SIZE + 1)
 			return -EINVAL;
 		memcpy(dst, src + 1, slen - 1);
 		*dlen = slen - 1;
@@ -81,8 +82,8 @@ static int lz4kd_decompress_crypto(struct crypto_tfm *tfm, const u8 *src, unsign
 	}
 	if (src[0] != 0)
 		return -EINVAL;
-	ret = lz4kd_decode(src, dst, slen, *dlen);
-	if (ret <= 0)
+	ret = lz4kd_decode(src, dst, slen, PAGE_SIZE);
+	if (ret != PAGE_SIZE)
 		return -EINVAL;
 	*dlen = ret;
 	return 0;

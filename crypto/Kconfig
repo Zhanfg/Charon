@@ -1288,6 +1288,16 @@ config CRYPTO_LZ4HC
 
 	  See https://github.com/lz4/lz4 for further information.
 
+config CRYPTO_ZSTD_PAGE
+	tristate "Zstandard single-page compression (experimental)"
+	depends on ARM64_4K_PAGES
+	select CRYPTO_ALGAPI
+	select ZSTD_COMPRESS
+	select ZSTD_DECOMPRESS
+	help
+	  Separate opt-in ZSTD profile with page-sized compression parameters.
+	  Preserves standard ZSTD frames and the existing generic provider.
+
 config CRYPTO_ZSTD
 	tristate "Zstd"
 	select CRYPTO_ALGAPI

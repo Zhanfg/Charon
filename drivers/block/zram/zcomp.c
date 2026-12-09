@@ -32,6 +32,9 @@ static const char * const backends[] = {
 #if IS_ENABLED(CONFIG_CRYPTO_842)
 	"842",
 #endif
+#if IS_ENABLED(CONFIG_CRYPTO_ZSTD_PAGE)
+	"zstd-page",
+#endif
 #if IS_ENABLED(CONFIG_CRYPTO_ZSTD)
 	"zstd",
 #endif
@@ -146,10 +149,14 @@ int zcomp_decompress(struct zcomp_strm *zstrm,
 		const void *src, unsigned int src_len, void *dst)
 {
 	unsigned int dst_len = PAGE_SIZE;
+	int ret;
 
-	return crypto_comp_decompress(zstrm->tfm,
-			src, src_len,
-			dst, &dst_len);
+	ret = crypto_comp_decompress(zstrm->tfm, src, src_len, dst, &dst_len);
+	if (ret)
+		return ret;
+
+	/* ZRAM must never report a successful partial-page read. */
+	return dst_len == PAGE_SIZE ? 0 : -EIO;
 }
 
 int zcomp_cpu_up_prepare(unsigned int cpu, struct hlist_node *node)
