@@ -103,7 +103,7 @@ static int smoke(void)
 	struct stat info;
 	uint64_t range[2] = { PAGE_BYTES, PAGE_BYTES };
 	unsigned int maj, min;
-	unsigned long long accepted, completed, stale, failed, full;
+	unsigned long long accepted, completed, stale, failed, full, previous_completed;
 	char buf[512], *end;
 	long new_id;
 	int trial, i, j;
@@ -136,6 +136,13 @@ static int smoke(void)
 		return -1;
 
 	for (trial = 0; trial < 64; trial++) {
+		/* Require new worker progress for each discard cycle, not an old count. */
+		if (!(trial % 4)) {
+			if (attr_read("charon_sddc_shadow_stat", buf, sizeof(buf)) ||
+			    sscanf(buf, "accepted=%llu completed=%llu stale=%llu failed=%llu full=%llu",
+				   &accepted, &previous_completed, &stale, &failed, &full) != 5 || failed)
+				return -1;
+		}
 		for (i = 0; i < PAGE_BYTES; i++)
 			written[i] = (unsigned char)(((i / 32) + trial) % 97);
 		if (pwrite(fd, written, PAGE_BYTES, PAGE_BYTES) != PAGE_BYTES ||
@@ -149,11 +156,11 @@ static int smoke(void)
 					   &accepted, &completed, &stale, &failed, &full) != 5 ||
 				    failed)
 					return -1;
-				if (j == 99 || (accepted && completed))
+				if (accepted && completed > previous_completed)
 					break;
 				usleep(10000);
 			}
-			if (!completed || ioctl(fd, BLKDISCARD, range) ||
+			if (j == 100 || completed <= previous_completed || ioctl(fd, BLKDISCARD, range) ||
 			    pread(fd, got, PAGE_BYTES, PAGE_BYTES) != PAGE_BYTES)
 				return -1;
 			for (i = 0; i < PAGE_BYTES; i++)
