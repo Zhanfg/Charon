@@ -942,11 +942,40 @@ static int encrypted_writeback_smoke(dev_t expected)
 			if (actual[off])
 				goto done;
 	}
-	stage = "overwrite-releases-backing";
+	/* Keep one framed slot live while an incompressible neighbor uses raw storage. */
+	stage = "mixed-raw-write";
+	recompress_page(wanted, 3);
+	if (pwrite(fd, wanted, PAGE_BYTES, 2 * PAGE_BYTES) != PAGE_BYTES ||
+	    attr_write("writeback", "page_index=2") ||
+	    bd_numbers(&blocks, &reads, &writes) || blocks != 2 || reads != 1 || writes != 2)
+		goto done;
+	stage = "mixed-raw-read";
+	if (pread(mapped, actual, PAGE_BYTES, 2 * PAGE_BYTES) != PAGE_BYTES ||
+	    memcmp(actual, wanted, PAGE_BYTES) ||
+	    pread(raw, actual, PAGE_BYTES, 2 * PAGE_BYTES) != PAGE_BYTES ||
+	    !memcmp(actual, wanted, PAGE_BYTES) || !memcmp(actual, zero, PAGE_BYTES) ||
+	    pread(fd, actual, PAGE_BYTES, 2 * PAGE_BYTES) != PAGE_BYTES ||
+	    memcmp(actual, wanted, PAGE_BYTES) ||
+	    bd_numbers(&blocks, &reads, &writes) || blocks != 2 || reads != 2 || writes != 2)
+		goto done;
+	stage = "mixed-frame-read";
+	recompress_page(wanted, 2);
+	if (pread(fd, actual, PAGE_BYTES, PAGE_BYTES) != PAGE_BYTES ||
+	    memcmp(actual, wanted, PAGE_BYTES) ||
+	    bd_numbers(&blocks, &reads, &writes) || blocks != 2 || reads != 3 || writes != 2)
+		goto done;
+	stage = "overwrite-releases-framed-backing";
 	recompress_page(wanted, 17);
 	if (pwrite(fd, wanted, PAGE_BYTES, PAGE_BYTES) != PAGE_BYTES ||
-	    bd_numbers(&blocks, &reads, &writes) || blocks ||
+	    bd_numbers(&blocks, &reads, &writes) || blocks != 1 ||
 	    pread(fd, actual, PAGE_BYTES, PAGE_BYTES) != PAGE_BYTES ||
+	    memcmp(actual, wanted, PAGE_BYTES))
+		goto done;
+	stage = "overwrite-releases-raw-backing";
+	recompress_page(wanted, 18);
+	if (pwrite(fd, wanted, PAGE_BYTES, 2 * PAGE_BYTES) != PAGE_BYTES ||
+	    bd_numbers(&blocks, &reads, &writes) || blocks ||
+	    pread(fd, actual, PAGE_BYTES, 2 * PAGE_BYTES) != PAGE_BYTES ||
 	    memcmp(actual, wanted, PAGE_BYTES))
 		goto done;
 	rc = 0;
@@ -983,6 +1012,7 @@ done:
 	}
 	puts("CHARON_ENCRYPTED_WRITEBACK_PASS blocks=1 reads=1 writes=1");
 	puts("CHARON_COMPRESSED_WRITEBACK_PASS frame=ZWC1");
+	puts("CHARON_MIXED_WRITEBACK_PASS framed=1 raw=1 reads=3 writes=2");
 	return 0;
 }
 
