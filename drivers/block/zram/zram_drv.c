@@ -33,6 +33,9 @@
 #include <linux/debugfs.h>
 #include <linux/cpuhotplug.h>
 #include <linux/part_stat.h>
+#if defined(CONFIG_ZRAM_CHARON_SDDC_EXPERIMENTAL) && defined(CONFIG_ZRAM_MULTI_COMP)
+#include <linux/sched/signal.h>
+#endif
 #ifdef CONFIG_ZRAM_CHARON_SWAP_OWNER
 #include <linux/charon_swap_owner.h>
 #include <linux/memcontrol.h>
@@ -2339,6 +2342,13 @@ static ssize_t recompress_store(struct device *dev,
 	for (index = scan_start; index < scan_end; index++) {
 		int err = 0;
 
+#ifdef CONFIG_ZRAM_CHARON_SDDC_EXPERIMENTAL
+		/* A bounded request may stop between complete slot transactions. */
+		if (have_slots && signal_pending(current)) {
+			ret = -EINTR;
+			break;
+		}
+#endif
 		zram_slot_lock(zram, index);
 
 		if (!zram_allocated(zram, index))

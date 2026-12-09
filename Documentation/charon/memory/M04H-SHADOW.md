@@ -106,3 +106,13 @@ Native allocation-class admission, locking, readback and separate
 writeback behavior remain in place. The guest fixture rejects invalid
 requests, shrinks two disjoint windows independently, tests idempotence
 when repeating a finished window, and verifies every page afterwards.
+
+
+### Interrupt bounded scans
+
+A pending signal stops an explicitly bounded request between slots, before
+taking the next slot lock. The request returns EINTR without rolling back
+completed slots. The same range can be submitted again; already-recompressed
+slots remain coherent. A legacy request without the bounded pair is unchanged.
+This does not impose a wall-time limit on one slot, start background work,
+or expose counters or ownership. This behavior stays on the experimental branch.

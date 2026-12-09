@@ -5,6 +5,8 @@
 #include <fcntl.h>
 #include <linux/fs.h>
 #include <pthread.h>
+#include <signal.h>
+#include <sys/time.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -624,6 +626,97 @@ static int bounded_scan_smoke(dev_t expected)
 	return 0;
 }
 
+
+static volatile sig_atomic_t scan_alarm;
+
+static void scan_alarm_handler(int signum)
+{
+	(void)signum;
+	scan_alarm = 1;
+}
+
+static int interrupt_scan_smoke(dev_t expected)
+{
+	enum { SLOTS = 1024 };
+	static unsigned char page[PAGE_BYTES] __attribute__((aligned(PAGE_BYTES)));
+	static unsigned char got[PAGE_BYTES] __attribute__((aligned(PAGE_BYTES)));
+	const char *cmd = "type=idle algo=zstd-page charon_scan_start=0 charon_scan_slots=1024";
+	const struct itimerval disarm = { 0 };
+	struct sigaction action = { .sa_handler = scan_alarm_handler }, old;
+	struct zram_bytes before, partial, final;
+	struct stat dev;
+	char attr[256];
+	int ctl, trial, i, rc, saved_errno;
+	ssize_t written;
+
+	if (swap_active || attr_write("recomp_algorithm", "algo=zstd-page priority=1") ||
+	    attr_write("disksize", "16777216"))
+		return -1;
+	owned_dev = 1;
+	fd = open(node, O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_DIRECT);
+	if (fd < 0 || fstat(fd, &dev) || !S_ISBLK(dev.st_mode) || dev.st_rdev != expected)
+		return -1;
+	for (i = 0; i < SLOTS; i++) {
+		recompress_page(page, i);
+		if (pwrite(fd, page, PAGE_BYTES, (off_t)i * PAGE_BYTES) != PAGE_BYTES)
+			return -1;
+	}
+	if (mm_bytes(&before) || attr_write("idle", "all"))
+		return -1;
+	snprintf(attr, sizeof(attr), "%s/recompress", dir);
+	ctl = open(attr, O_WRONLY | O_CLOEXEC);
+	if (ctl < 0)
+		return -1;
+	if (sigemptyset(&action.sa_mask) || sigaction(SIGALRM, &action, &old)) {
+		close(ctl);
+		return -1;
+	}
+
+	/* No restart on EINTR. Reject a signal that only preempted the write. */
+	rc = -1;
+	for (trial = 0; trial < 5; trial++) {
+		struct itimerval alarm = { .it_value = { .tv_usec = 1000L << trial } };
+
+		scan_alarm = 0;
+		if (setitimer(ITIMER_REAL, &alarm, NULL))
+			break;
+		written = write(ctl, cmd, strlen(cmd));
+		saved_errno = errno;
+		if (setitimer(ITIMER_REAL, &disarm, NULL))
+			break;
+		if (written >= 0 || saved_errno != EINTR || !scan_alarm ||
+		    mm_bytes(&partial) || partial.logical != before.logical)
+			break;
+		if (partial.compressed < before.compressed) {
+			rc = 0;
+			break;
+		}
+	}
+	/* No further timer delivery before restoring the disposition. */
+	if (setitimer(ITIMER_REAL, &disarm, NULL))
+		rc = -1;
+	if (sigaction(SIGALRM, &old, NULL))
+		rc = -1;
+	if (close(ctl) || rc || attr_write("recompress", cmd) ||
+	    mm_bytes(&final) || final.logical != before.logical ||
+	    final.compressed >= partial.compressed)
+		return -1;
+	for (i = 0; i < SLOTS; i++) {
+		recompress_page(page, i);
+		if (pread(fd, got, PAGE_BYTES, (off_t)i * PAGE_BYTES) != PAGE_BYTES ||
+		    memcmp(page, got, PAGE_BYTES))
+			return -1;
+	}
+	rc = close(fd);
+	fd = -1;
+	if (rc || attr_write("reset", "1"))
+		return -1;
+	owned_dev = 0;
+	printf("CHARON_RECOMP_INTERRUPT_PASS before=%llu partial=%llu final=%llu\n",
+	       before.compressed, partial.compressed, final.compressed);
+	return 0;
+}
+
 static int close_device(void)
 {
 	char num[24];
@@ -738,7 +831,8 @@ static int smoke(void)
 	    attr_read("charon_sddc_shadow_stat", buf, sizeof(buf)) ||
 	    strcmp(buf, "accepted=0 completed=0 stale=0 failed=0 full=0\n"))
 		return -1;
-	if (recompress_matrix(makedev(maj, min)) || bounded_scan_smoke(makedev(maj, min))) {
+	if (recompress_matrix(makedev(maj, min)) || bounded_scan_smoke(makedev(maj, min)) ||
+	    interrupt_scan_smoke(makedev(maj, min))) {
 		fputs("CHARON_NATIVE_RECOMP_FAIL\n", stderr);
 		return -1;
 	}
