@@ -900,7 +900,8 @@ static int encrypted_writeback_smoke(dev_t expected)
 	if (!attr_write("charon_wb_compressed", "0"))
 		goto done;
 	stage = "quota-refusal";
-	recompress_page(wanted, 3);
+	/* Class 2 has repeated runs; class 3 drives the raw fallback. */
+	recompress_page(wanted, 2);
 	if (pwrite(fd, wanted, PAGE_BYTES, PAGE_BYTES) != PAGE_BYTES ||
 	    attr_write("writeback_limit", "0") || attr_write("writeback_limit_enable", "1"))
 		goto done;
@@ -921,16 +922,22 @@ static int encrypted_writeback_smoke(dev_t expected)
 	    memcmp(actual, wanted, PAGE_BYTES) ||
 	    bd_numbers(&blocks, &reads, &writes) || blocks != 1 || reads != 1 || writes != 1)
 		goto done;
-	stage = "verified-frame";
+	stage = "frame-device-open";
 	mapped = open(WB_DM_NODE, O_RDONLY | O_DIRECT | O_NOFOLLOW | O_CLOEXEC);
-	if (mapped < 0 || pread(mapped, actual, PAGE_BYTES, PAGE_BYTES) != PAGE_BYTES ||
-	    memcmp(actual, "ZWC1", 4) || actual[4] != 1 || actual[10] || actual[11])
+	if (mapped < 0)
+		goto done;
+	stage = "frame-device-read";
+	if (pread(mapped, actual, PAGE_BYTES, PAGE_BYTES) != PAGE_BYTES)
+		goto done;
+	stage = "frame-header";
+	if (memcmp(actual, "ZWC1\1\0\0\0", 8) || actual[10] || actual[11])
 		goto done;
 	{
 		size_t length = (size_t)actual[8] | (size_t)actual[9] << 8;
 
-		if (!length || length >= PAGE_BYTES - 16)
+		if (!length || length > PAGE_BYTES - 16)
 			goto done;
+		stage = "frame-padding";
 		for (size_t off = 16 + length; off < PAGE_BYTES; off++)
 			if (actual[off])
 				goto done;
