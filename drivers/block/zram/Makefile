@@ -3,4 +3,6 @@ zram-y	:=	zcomp.o zram_drv.o
 
 obj-$(CONFIG_ZRAM)	+=	zram.o
 
-zram-$(CONFIG_ZRAM_CHARON_SDDC_EXPERIMENTAL) += charon_sddc_delta.o charon_sddc_lz4kd.o
+zram-$(CONFIG_ZRAM_CHARON_SDDC_EXPERIMENTAL) += charon_sddc_delta.o charon_sddc_lz4kd.o charon_sddc_pool.o
+
+zram-$(CONFIG_ZRAM_CHARON_SDDC_KUNIT_TEST) += charon_sddc_pool_test.o

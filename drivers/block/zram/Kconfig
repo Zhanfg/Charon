@@ -105,3 +105,11 @@ config ZRAM_CHARON_SDDC_EXPERIMENTAL
 	help
 	  Compile isolated, non-exported delta frame helpers for research.
 	  This does not change the ZRAM data path or select a compressor.
+
+config ZRAM_CHARON_SDDC_KUNIT_TEST
+	bool "Charon SDDC base pool KUnit tests"
+	depends on ZRAM_CHARON_SDDC_EXPERIMENTAL && ZRAM=y && KUNIT=y
+	default n
+	help
+	  Tests for immutable base lifetime, stale generations, domains and
+	  bounded cache admission. Built-in test configuration only.
