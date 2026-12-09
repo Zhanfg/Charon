@@ -892,6 +892,7 @@ static int encrypted_writeback_smoke(dev_t expected)
 		goto done;
 	owned_dev = 1; /* reset detaches backing even when disksize setup fails */
 	if (attr_write("charon_wb_compressed", "1") ||
+	    attr_write("recomp_algorithm", "algo=zstd-page priority=1") ||
 	    attr_write("disksize", "16777216"))
 		goto done;
 	fd = open(node, O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_DIRECT);
@@ -964,18 +965,45 @@ static int encrypted_writeback_smoke(dev_t expected)
 	    memcmp(actual, wanted, PAGE_BYTES) ||
 	    bd_numbers(&blocks, &reads, &writes) || blocks != 2 || reads != 3 || writes != 2)
 		goto done;
+	stage = "second-codec-recompress";
+	recompress_page(wanted, 6);
+	if (pwrite(fd, wanted, PAGE_BYTES, 3 * PAGE_BYTES) != PAGE_BYTES ||
+	    attr_write("idle", "all") ||
+	    attr_write("recompress",
+		       "type=idle algo=zstd-page charon_scan_start=3 charon_scan_slots=1"))
+		goto done;
+	stage = "second-codec-write";
+	if (attr_write("writeback", "page_index=3") ||
+	    bd_numbers(&blocks, &reads, &writes) || blocks != 3 || reads != 3 || writes != 3)
+		goto done;
+	stage = "second-codec-header";
+	if (pread(mapped, actual, PAGE_BYTES, 3 * PAGE_BYTES) != PAGE_BYTES ||
+	    memcmp(actual, "ZWC1\3\0\0\0", 8) || actual[10] != 1 || actual[11])
+		goto done;
+	stage = "second-codec-readback";
+	if (pread(fd, actual, PAGE_BYTES, 3 * PAGE_BYTES) != PAGE_BYTES ||
+	    memcmp(actual, wanted, PAGE_BYTES) ||
+	    bd_numbers(&blocks, &reads, &writes) || blocks != 3 || reads != 4 || writes != 3)
+		goto done;
 	stage = "overwrite-releases-framed-backing";
 	recompress_page(wanted, 17);
 	if (pwrite(fd, wanted, PAGE_BYTES, PAGE_BYTES) != PAGE_BYTES ||
-	    bd_numbers(&blocks, &reads, &writes) || blocks != 1 ||
+	    bd_numbers(&blocks, &reads, &writes) || blocks != 2 ||
 	    pread(fd, actual, PAGE_BYTES, PAGE_BYTES) != PAGE_BYTES ||
 	    memcmp(actual, wanted, PAGE_BYTES))
 		goto done;
 	stage = "overwrite-releases-raw-backing";
 	recompress_page(wanted, 18);
 	if (pwrite(fd, wanted, PAGE_BYTES, 2 * PAGE_BYTES) != PAGE_BYTES ||
-	    bd_numbers(&blocks, &reads, &writes) || blocks ||
+	    bd_numbers(&blocks, &reads, &writes) || blocks != 1 ||
 	    pread(fd, actual, PAGE_BYTES, 2 * PAGE_BYTES) != PAGE_BYTES ||
+	    memcmp(actual, wanted, PAGE_BYTES))
+		goto done;
+	stage = "overwrite-releases-second-codec";
+	recompress_page(wanted, 19);
+	if (pwrite(fd, wanted, PAGE_BYTES, 3 * PAGE_BYTES) != PAGE_BYTES ||
+	    bd_numbers(&blocks, &reads, &writes) || blocks ||
+	    pread(fd, actual, PAGE_BYTES, 3 * PAGE_BYTES) != PAGE_BYTES ||
 	    memcmp(actual, wanted, PAGE_BYTES))
 		goto done;
 	rc = 0;
@@ -1013,6 +1041,7 @@ done:
 	puts("CHARON_ENCRYPTED_WRITEBACK_PASS blocks=1 reads=1 writes=1");
 	puts("CHARON_COMPRESSED_WRITEBACK_PASS frame=ZWC1");
 	puts("CHARON_MIXED_WRITEBACK_PASS framed=1 raw=1 reads=3 writes=2");
+	puts("CHARON_SECOND_CODEC_WRITEBACK_PASS priority=1 reads=4 writes=3");
 	return 0;
 }
 
