@@ -85,3 +85,24 @@ reuse, Alias/Delta or full ABI.
 
 Until these checks pass, the normal ZRAM object remains the sole stored
 representation. The ownership gate described here is not implemented.
+
+
+## Bounded native recompression experiment
+
+With `CONFIG_ZRAM_MULTI_COMP` and `CONFIG_ZRAM_CHARON_SDDC_EXPERIMENTAL`,
+`charon_recompress_scan_max` is a read-only feature check and reports 4096.
+A privileged caller may bound a normal recompression request with both
+`charon_scan_start=` (zero-based slot) and `charon_scan_slots=`. Both
+are in 4 KiB slots on this branch. Omit both to retain the original
+whole-device scan. The experiment rejects empty, partial, duplicate,
+oversized and out-of-device ranges instead of broadening a scan.
+A kernel built from this source without the experimental option rejects
+the new attributes in a recompression request; an older kernel may ignore
+unknown options, so test for the capability attribute before issuing them.
+
+The cap bounds visited slots, not successful recompressions, latency or
+CPU time. It adds no background task, common layout or storage format.
+Native allocation-class admission, locking, readback and separate
+writeback behavior remain in place. The guest fixture rejects invalid
+requests, shrinks two disjoint windows independently, tests idempotence
+when repeating a finished window, and verifies every page afterwards.

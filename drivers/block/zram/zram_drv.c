@@ -46,6 +46,24 @@
 #endif
 #endif
 
+#if defined(CONFIG_ZRAM_CHARON_SDDC_EXPERIMENTAL) && defined(CONFIG_ZRAM_MULTI_COMP)
+#define ZRAM_CHARON_SCAN_MAX 4096UL
+
+static int zram_recompress_scan_window(unsigned long total, bool have_start,
+				       bool have_slots, unsigned long start,
+				       unsigned long slots, unsigned long *end)
+{
+	if (!have_start && !have_slots)
+		return 0;
+	if (!have_start || !have_slots || !slots || slots > ZRAM_CHARON_SCAN_MAX ||
+	    start >= total || slots > total - start)
+		return -EINVAL;
+	*end = start + slots;
+	return 0;
+}
+
+#endif
+
 static DEFINE_IDR(zram_index_idr);
 /* idr index must be protected */
 static DEFINE_MUTEX(zram_index_mutex);
@@ -1702,7 +1720,32 @@ static void zram_shadow_state_test(struct kunit *test)
 	}
 }
 
+#ifdef CONFIG_ZRAM_MULTI_COMP
+static void zram_recompress_scan_window_test(struct kunit *test)
+{
+	unsigned long end = 16;
+
+	KUNIT_EXPECT_EQ(test, zram_recompress_scan_window(16, false, false,
+							 0, 0, &end), 0);
+	KUNIT_EXPECT_EQ(test, end, 16UL);
+	KUNIT_EXPECT_EQ(test, zram_recompress_scan_window(16, true, true,
+							 12, 4, &end), 0);
+	KUNIT_EXPECT_EQ(test, end, 16UL);
+	KUNIT_EXPECT_EQ(test, zram_recompress_scan_window(16, true, false,
+							 0, 0, &end), -EINVAL);
+	KUNIT_EXPECT_EQ(test, zram_recompress_scan_window(16, true, true,
+							 15, 2, &end), -EINVAL);
+	KUNIT_EXPECT_EQ(test, zram_recompress_scan_window(65536, true, true,
+							 0, 4097, &end), -EINVAL);
+	KUNIT_EXPECT_EQ(test, zram_recompress_scan_window(16, true, true,
+							 ULONG_MAX, 1, &end), -EINVAL);
+}
+#endif
+
 static struct kunit_case zram_shadow_cases[] = {
+#ifdef CONFIG_ZRAM_MULTI_COMP
+	KUNIT_CASE(zram_recompress_scan_window_test),
+#endif
 	KUNIT_CASE(zram_shadow_epoch_test),
 	KUNIT_CASE(zram_shadow_state_test),
 	{}
@@ -2166,13 +2209,28 @@ static int zram_recompress(struct zram *zram, u32 index, struct page *page,
 #define RECOMPRESS_IDLE		(1 << 0)
 #define RECOMPRESS_HUGE		(1 << 1)
 
+#ifdef CONFIG_ZRAM_CHARON_SDDC_EXPERIMENTAL
+static ssize_t charon_recompress_scan_max_show(struct device *dev,
+					     struct device_attribute *attr,
+					     char *buf)
+{
+	return sysfs_emit(buf, "%lu\n", ZRAM_CHARON_SCAN_MAX);
+}
+static DEVICE_ATTR(charon_recompress_scan_max, 0444,
+		   charon_recompress_scan_max_show, NULL);
+#endif
+
 static ssize_t recompress_store(struct device *dev,
 				struct device_attribute *attr,
 				const char *buf, size_t len)
 {
 	u32 prio = ZRAM_SECONDARY_COMP, prio_max = ZRAM_MAX_COMPS;
 	struct zram *zram = dev_to_zram(dev);
-	unsigned long nr_pages = zram->disksize >> PAGE_SHIFT;
+	unsigned long scan_start = 0, scan_end;
+#ifdef CONFIG_ZRAM_CHARON_SDDC_EXPERIMENTAL
+	unsigned long scan_slots = 0;
+	bool have_start = false, have_slots = false;
+#endif
 	char *args, *param, *val, *algo = NULL;
 	u32 mode = 0, threshold = 0;
 	unsigned long index;
@@ -2207,6 +2265,26 @@ static ssize_t recompress_store(struct device *dev,
 			continue;
 		}
 
+#ifdef CONFIG_ZRAM_CHARON_SDDC_EXPERIMENTAL
+		if (!strcmp(param, "charon_scan_start")) {
+			if (have_start || kstrtoul(val, 10, &scan_start))
+				return -EINVAL;
+			have_start = true;
+			continue;
+		}
+
+		if (!strcmp(param, "charon_scan_slots")) {
+			if (have_slots || kstrtoul(val, 10, &scan_slots))
+				return -EINVAL;
+			have_slots = true;
+			continue;
+		}
+#else
+		if (!strcmp(param, "charon_scan_start") ||
+		    !strcmp(param, "charon_scan_slots"))
+			return -EOPNOTSUPP;
+#endif
+
 		if (!strcmp(param, "algo")) {
 			algo = val;
 			continue;
@@ -2221,6 +2299,15 @@ static ssize_t recompress_store(struct device *dev,
 		ret = -EINVAL;
 		goto release_init_lock;
 	}
+
+	/* Read current capacity under the same lock that pins the table. */
+	scan_end = zram->disksize >> PAGE_SHIFT;
+#ifdef CONFIG_ZRAM_CHARON_SDDC_EXPERIMENTAL
+	ret = zram_recompress_scan_window(scan_end, have_start, have_slots,
+					  scan_start, scan_slots, &scan_end);
+	if (ret)
+		goto release_init_lock;
+#endif
 
 	if (algo) {
 		bool found = false;
@@ -2249,7 +2336,7 @@ static ssize_t recompress_store(struct device *dev,
 	}
 
 	ret = len;
-	for (index = 0; index < nr_pages; index++) {
+	for (index = scan_start; index < scan_end; index++) {
 		int err = 0;
 
 		zram_slot_lock(zram, index);
@@ -2645,6 +2732,9 @@ static struct attribute *zram_disk_attrs[] = {
 #ifdef CONFIG_ZRAM_MULTI_COMP
 	&dev_attr_recomp_algorithm.attr,
 	&dev_attr_recompress.attr,
+#ifdef CONFIG_ZRAM_CHARON_SDDC_EXPERIMENTAL
+	&dev_attr_charon_recompress_scan_max.attr,
+#endif
 #endif
 	NULL,
 };

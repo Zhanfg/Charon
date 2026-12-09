@@ -440,6 +440,69 @@ static int recompress_matrix(dev_t expected)
 	return 0;
 }
 
+
+static int bounded_scan_smoke(dev_t expected)
+{
+	enum { SLOTS = 256 };
+	static unsigned char written[PAGE_BYTES] __attribute__((aligned(PAGE_BYTES)));
+	static unsigned char readback[PAGE_BYTES] __attribute__((aligned(PAGE_BYTES)));
+	const char *base = "type=idle algo=zstd-page";
+	struct zram_bytes before, first, replay, second;
+	char buf[160], command[160];
+	struct stat dev;
+	size_t i;
+	int rc;
+
+	if (swap_active || attr_read("charon_recompress_scan_max", buf, sizeof(buf)) ||
+	    strcmp(buf, "4096\n") ||
+	    attr_write("recomp_algorithm", "algo=zstd-page priority=1") ||
+	    attr_write("disksize", "16777216"))
+		return -1;
+	owned_dev = 1;
+	fd = open(node, O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_DIRECT);
+	if (fd < 0 || fstat(fd, &dev) || !S_ISBLK(dev.st_mode) || dev.st_rdev != expected)
+		return -1;
+
+	for (i = 0; i < SLOTS; i++) {
+		recompress_page(written, i);
+		if (pwrite(fd, written, PAGE_BYTES, i * PAGE_BYTES) != PAGE_BYTES)
+			return -1;
+	}
+	if (mm_bytes(&before) || attr_write("idle", "all") ||
+	    !attr_write("recompress", "type=idle charon_scan_start=0") ||
+	    !attr_write("recompress", "type=idle charon_scan_start=0 charon_scan_slots=0") ||
+	    !attr_write("recompress", "type=idle charon_scan_start=0 charon_scan_slots=4097") ||
+	    !attr_write("recompress", "type=idle charon_scan_start=4096 charon_scan_slots=1") ||
+	    !attr_write("recompress", "type=idle charon_scan_start=0 charon_scan_start=1 charon_scan_slots=1") ||
+	    mm_bytes(&first) || first.compressed != before.compressed)
+		return -1;
+
+	snprintf(command, sizeof(command), "%s charon_scan_start=0 charon_scan_slots=128", base);
+	if (attr_write("recompress", command) || mm_bytes(&first) ||
+	    first.compressed >= before.compressed || attr_write("idle", "all") ||
+	    attr_write("recompress", command) || mm_bytes(&replay) ||
+	    replay.compressed != first.compressed)
+		return -1;
+
+	snprintf(command, sizeof(command), "%s charon_scan_start=128 charon_scan_slots=128", base);
+	if (attr_write("recompress", command) || mm_bytes(&second) ||
+	    second.compressed >= first.compressed || second.logical != before.logical)
+		return -1;
+	for (i = 0; i < SLOTS; i++) {
+		recompress_page(written, i);
+		if (pread(fd, readback, PAGE_BYTES, i * PAGE_BYTES) != PAGE_BYTES ||
+		    memcmp(written, readback, PAGE_BYTES))
+			return -1;
+	}
+	rc = close(fd);
+	fd = -1;
+	if (rc || attr_write("reset", "1"))
+		return -1;
+	owned_dev = 0;
+	puts("CHARON_RECOMP_WINDOW_PASS");
+	return 0;
+}
+
 static int close_device(void)
 {
 	char num[24];
@@ -554,7 +617,7 @@ static int smoke(void)
 	    attr_read("charon_sddc_shadow_stat", buf, sizeof(buf)) ||
 	    strcmp(buf, "accepted=0 completed=0 stale=0 failed=0 full=0\n"))
 		return -1;
-	if (recompress_matrix(makedev(maj, min))) {
+	if (recompress_matrix(makedev(maj, min)) || bounded_scan_smoke(makedev(maj, min))) {
 		fputs("CHARON_NATIVE_RECOMP_FAIL\n", stderr);
 		return -1;
 	}
