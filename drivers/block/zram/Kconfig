@@ -96,3 +96,12 @@ config ZRAM_MULTI_COMP
 	  re-compress pages using a potentially slower but more effective
 	  compression algorithm. Note, that IDLE page recompression
 	  requires ZRAM_TRACK_ENTRY_ACTIME.
+
+config ZRAM_CHARON_SDDC_EXPERIMENTAL
+	bool "Charon SDDC experimental frame helpers"
+	depends on ZRAM && ARM64_4K_PAGES
+	select CRC32
+	default n
+	help
+	  Compile isolated, non-exported delta frame helpers for research.
+	  This does not change the ZRAM data path or select a compressor.
