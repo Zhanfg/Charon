@@ -9,14 +9,16 @@
 #include <stdint.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/swap.h>
 #include <sys/sysmacros.h>
 #include <unistd.h>
 
 #define CONTROL "/sys/class/zram-control/"
 #define PAGE_BYTES 4096
 #define DEVICE_BYTES (16 * 1024 * 1024)
-static int fd = -1, id = -1, owned_dev;
+static int fd = -1, id = -1, owned_dev, swap_active;
 static char dir[128], node[128];
 
 static int read_text(const char *path, char *buf, size_t cap)
@@ -77,6 +79,129 @@ static int isolated_guest(void)
 	return found;
 }
 
+
+/* A single known scratch swap area; reject unrelated or malformed rows. */
+static int swap_used(int active, unsigned long *used)
+{
+	char buf[1024], path[128], type[24], extra;
+	unsigned long size;
+	int prio;
+	char *entry, *end;
+
+	if (read_text("/proc/swaps", buf, sizeof(buf)) ||
+	    strncmp(buf, "Filename", 8))
+		return -1;
+	entry = strchr(buf, '\n');
+	if (!entry)
+		return -1;
+	entry++;
+	*used = 0;
+	if (!active)
+		return *entry ? -1 : 0;
+	end = strchr(entry, '\n');
+	if (!end || end[1])
+		return -1;
+	*end = '\0';
+	if (sscanf(entry, "%127s %23s %lu %lu %d %c",
+		   path, type, &size, used, &prio, &extra) != 5 ||
+	    strcmp(path, node) || strcmp(type, "partition") ||
+	    !size || *used > size)
+		return -1;
+	return 0;
+}
+
+static unsigned char swap_byte(size_t off)
+{
+	return (unsigned char)((off / 128 + off / PAGE_BYTES * 19) % 251);
+}
+
+static int swap_smoke(void)
+{
+	enum { NR_PAGES = 128, MAP_BYTES = NR_PAGES * PAGE_BYTES };
+	static unsigned char hdr[PAGE_BYTES] __attribute__((aligned(PAGE_BYTES)));
+	const uint32_t version = 1, last_page = DEVICE_BYTES / PAGE_BYTES - 1;
+	unsigned char residency[NR_PAGES], *mapping = MAP_FAILED;
+	unsigned long used;
+	size_t i;
+	int attempt, nonresident, ret = -1;
+
+	if (swap_used(0, &used))
+		return -1;
+
+	/*
+	 * Linux swap_header.info starts after the 1024-byte bootbits area.
+	 * Version and last_page use native byte order; remaining fields are zero.
+	 */
+	memcpy(hdr + 1024, &version, sizeof(version));
+	memcpy(hdr + 1028, &last_page, sizeof(last_page));
+	memcpy(hdr + PAGE_BYTES - 10, "SWAPSPACE2", 10);
+	if (pwrite(fd, hdr, sizeof(hdr), 0) != sizeof(hdr))
+		return -1;
+	ret = close(fd);
+	fd = -1;
+	if (ret || swapon(node, 0))
+		return -1;
+	ret = -1;
+	swap_active = 1;
+	if (swap_used(1, &used) || used)
+		goto out;
+
+	mapping = mmap(NULL, MAP_BYTES, PROT_READ | PROT_WRITE,
+		       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if (mapping == MAP_FAILED || madvise(mapping, MAP_BYTES, MADV_NOHUGEPAGE))
+		goto out;
+	for (i = 0; i < MAP_BYTES; i++)
+		mapping[i] = swap_byte(i);
+
+	for (attempt = 0; attempt < 30; attempt++) {
+		if (madvise(mapping, MAP_BYTES, MADV_PAGEOUT))
+			goto out;
+		usleep(20000);
+		if (mincore(mapping, MAP_BYTES, residency) || swap_used(1, &used))
+			goto out;
+		nonresident = 0;
+		for (i = 0; i < NR_PAGES; i++)
+			nonresident += !(residency[i] & 1);
+		if (used && nonresident)
+			break;
+	}
+	if (attempt == 30)
+		goto out;
+	for (i = 0; i < MAP_BYTES; i++)
+		if (mapping[i] != swap_byte(i))
+			goto out;
+
+	/* Page freshly swapped data in via swapoff before validating it again. */
+	for (i = 0; i < MAP_BYTES; i++)
+		mapping[i] = swap_byte(i) ^ 0xff;
+	for (attempt = 0; attempt < 30; attempt++) {
+		if (madvise(mapping, MAP_BYTES, MADV_PAGEOUT))
+			goto out;
+		usleep(20000);
+		if (mincore(mapping, MAP_BYTES, residency) || swap_used(1, &used))
+			goto out;
+		nonresident = 0;
+		for (i = 0; i < NR_PAGES; i++)
+			nonresident += !(residency[i] & 1);
+		if (used && nonresident)
+			break;
+	}
+	if (attempt == 30 || swapoff(node))
+		goto out;
+	swap_active = 0;
+	if (swap_used(0, &used))
+		goto out;
+	for (i = 0; i < MAP_BYTES; i++)
+		if (mapping[i] != (unsigned char)(swap_byte(i) ^ 0xff))
+			goto out;
+	puts("CHARON_SDDC_SWAP_PASS");
+	ret = 0;
+out:
+	if (mapping != MAP_FAILED && munmap(mapping, MAP_BYTES))
+		ret = -1;
+	return ret;
+}
+
 static int close_device(void)
 {
 	char num[24];
@@ -85,6 +210,11 @@ static int close_device(void)
 	if (fd >= 0) {
 		ret |= close(fd);
 		fd = -1;
+	}
+	if (swap_active) {
+		if (swapoff(node))
+			return -1; /* Never reset/remove an active swap device. */
+		swap_active = 0;
 	}
 	if (owned_dev) {
 		ret |= attr_write("reset", "1");
@@ -169,9 +299,10 @@ static int smoke(void)
 		}
 	}
 
-	if (close(fd))
+	if (swap_smoke()) {
+		fputs("CHARON_SDDC_SWAP_FAIL\n", stderr);
 		return -1;
-	fd = -1;
+	}
 	if (attr_write("reset", "1"))
 		return -1;
 	owned_dev = 0;
