@@ -717,6 +717,70 @@ static int interrupt_scan_smoke(dev_t expected)
 	return 0;
 }
 
+
+static int age_scan_smoke(dev_t expected)
+{
+	enum { SLOTS = 256, HALF = 128 };
+	static unsigned char page[PAGE_BYTES] __attribute__((aligned(PAGE_BYTES)));
+	static unsigned char got[PAGE_BYTES] __attribute__((aligned(PAGE_BYTES)));
+	const char *cold = "type=idle algo=zstd-page charon_scan_start=0 charon_scan_slots=128 charon_idle_age_sec=1";
+	const char *fresh = "type=idle algo=zstd-page charon_scan_start=128 charon_scan_slots=128 charon_idle_age_sec=1";
+	struct zram_bytes before, first, warm, final;
+	struct stat dev;
+	char cap[24];
+	int i, rc;
+
+	if (swap_active ||
+	    attr_read("charon_recompress_idle_age_max", cap, sizeof(cap)) ||
+	    strcmp(cap, "86400\n") ||
+	    attr_write("recomp_algorithm", "algo=zstd-page priority=1") ||
+	    attr_write("disksize", "16777216"))
+		return -1;
+	owned_dev = 1;
+	fd = open(node, O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_DIRECT);
+	if (fd < 0 || fstat(fd, &dev) || !S_ISBLK(dev.st_mode) || dev.st_rdev != expected)
+		return -1;
+	for (i = 0; i < HALF; i++) {
+		recompress_page(page, i);
+		if (pwrite(fd, page, PAGE_BYTES, (off_t)i * PAGE_BYTES) != PAGE_BYTES)
+			return -1;
+	}
+	if (sleep(2))
+		return -1;
+	for (i = HALF; i < SLOTS; i++) {
+		recompress_page(page, i);
+		if (pwrite(fd, page, PAGE_BYTES, (off_t)i * PAGE_BYTES) != PAGE_BYTES)
+			return -1;
+	}
+	if (mm_bytes(&before) ||
+	    !attr_write("recompress", "type=idle charon_idle_age_sec=1") ||
+	    !attr_write("recompress", "type=huge charon_scan_start=0 charon_scan_slots=128 charon_idle_age_sec=1") ||
+	    !attr_write("recompress", "type=idle charon_scan_start=0 charon_scan_slots=128 charon_idle_age_sec=0") ||
+	    !attr_write("recompress", "type=idle charon_scan_start=0 charon_scan_slots=128 charon_idle_age_sec=86401") ||
+	    mm_bytes(&first) || first.compressed != before.compressed ||
+	    attr_write("recompress", fresh) || mm_bytes(&warm) ||
+	    warm.compressed != before.compressed ||
+	    attr_write("recompress", cold) || mm_bytes(&first) ||
+	    first.compressed >= before.compressed || sleep(2) ||
+	    attr_write("recompress", fresh) || mm_bytes(&final) ||
+	    final.compressed >= first.compressed || final.logical != before.logical)
+		return -1;
+	for (i = 0; i < SLOTS; i++) {
+		recompress_page(page, i);
+		if (pread(fd, got, PAGE_BYTES, (off_t)i * PAGE_BYTES) != PAGE_BYTES ||
+		    memcmp(page, got, PAGE_BYTES))
+			return -1;
+	}
+	rc = close(fd);
+	fd = -1;
+	if (rc || attr_write("reset", "1"))
+		return -1;
+	owned_dev = 0;
+	printf("CHARON_RECOMP_AGE_PASS before=%llu fresh=%llu old=%llu final=%llu\n",
+	       before.compressed, warm.compressed, first.compressed, final.compressed);
+	return 0;
+}
+
 static int close_device(void)
 {
 	char num[24];
@@ -832,7 +896,8 @@ static int smoke(void)
 	    strcmp(buf, "accepted=0 completed=0 stale=0 failed=0 full=0\n"))
 		return -1;
 	if (recompress_matrix(makedev(maj, min)) || bounded_scan_smoke(makedev(maj, min)) ||
-	    interrupt_scan_smoke(makedev(maj, min))) {
+	    interrupt_scan_smoke(makedev(maj, min)) ||
+	    age_scan_smoke(makedev(maj, min))) {
 		fputs("CHARON_NATIVE_RECOMP_FAIL\n", stderr);
 		return -1;
 	}

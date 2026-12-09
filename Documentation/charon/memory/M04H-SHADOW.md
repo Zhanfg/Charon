@@ -116,3 +116,17 @@ completed slots. The same range can be submitted again; already-recompressed
 slots remain coherent. A legacy request without the bounded pair is unchanged.
 This does not impose a wall-time limit on one slot, start background work,
 or expose counters or ownership. This behavior stays on the experimental branch.
+
+
+### Age-filtered bounded recompression
+
+With the existing, optional `CONFIG_ZRAM_TRACK_ENTRY_ACTIME`, experimental
+`charon_recompress_idle_age_max` announces a seconds-based filter. A
+`recompress` request may supply `charon_idle_age_sec=1..86400` only alongside
+both range fields and `type=idle` or `type=huge_idle`. It uses last application
+access under the slot lock rather than the global `idle` scan and skips
+unknown or recent access times. It does not mark other slots idle or start
+background work. The existing access time is preserved by age-filtered
+recompression, including successful replacement. The legacy path is unchanged.
+The optional access tracking costs an 8-byte timestamp per slot (plus possible
+layout padding); this experiment must not enable it in the production config.

@@ -51,6 +51,7 @@
 
 #if defined(CONFIG_ZRAM_CHARON_SDDC_EXPERIMENTAL) && defined(CONFIG_ZRAM_MULTI_COMP)
 #define ZRAM_CHARON_SCAN_MAX 4096UL
+#define ZRAM_CHARON_IDLE_AGE_MAX 86400U
 
 static int zram_recompress_scan_window(unsigned long total, bool have_start,
 				       bool have_slots, unsigned long start,
@@ -2221,6 +2222,15 @@ static ssize_t charon_recompress_scan_max_show(struct device *dev,
 }
 static DEVICE_ATTR(charon_recompress_scan_max, 0444,
 		   charon_recompress_scan_max_show, NULL);
+#ifdef CONFIG_ZRAM_TRACK_ENTRY_ACTIME
+static ssize_t charon_recompress_idle_age_max_show(struct device *dev,
+						  struct device_attribute *attr,
+						  char *buf)
+{
+	return sysfs_emit(buf, "%u\n", ZRAM_CHARON_IDLE_AGE_MAX);
+}
+static DEVICE_ATTR_RO(charon_recompress_idle_age_max);
+#endif
 #endif
 
 static ssize_t recompress_store(struct device *dev,
@@ -2233,6 +2243,10 @@ static ssize_t recompress_store(struct device *dev,
 #ifdef CONFIG_ZRAM_CHARON_SDDC_EXPERIMENTAL
 	unsigned long scan_slots = 0;
 	bool have_start = false, have_slots = false;
+#ifdef CONFIG_ZRAM_TRACK_ENTRY_ACTIME
+	u32 idle_age = 0;
+	ktime_t age_cutoff = 0;
+#endif
 #endif
 	char *args, *param, *val, *algo = NULL;
 	u32 mode = 0, threshold = 0;
@@ -2288,11 +2302,31 @@ static ssize_t recompress_store(struct device *dev,
 			return -EOPNOTSUPP;
 #endif
 
+		if (!strcmp(param, "charon_idle_age_sec")) {
+#if defined(CONFIG_ZRAM_CHARON_SDDC_EXPERIMENTAL) && defined(CONFIG_ZRAM_TRACK_ENTRY_ACTIME)
+			if (idle_age || kstrtou32(val, 10, &idle_age) || !idle_age ||
+			    idle_age > ZRAM_CHARON_IDLE_AGE_MAX)
+				return -EINVAL;
+			continue;
+#else
+			return -EOPNOTSUPP;
+#endif
+		}
+
 		if (!strcmp(param, "algo")) {
 			algo = val;
 			continue;
 		}
 	}
+
+#if defined(CONFIG_ZRAM_CHARON_SDDC_EXPERIMENTAL) && defined(CONFIG_ZRAM_TRACK_ENTRY_ACTIME)
+	if (idle_age) {
+		if (!have_start || !have_slots || !(mode & RECOMPRESS_IDLE))
+			return -EINVAL;
+		age_cutoff = ktime_sub_ns(ktime_get_boottime(),
+					(u64)idle_age * NSEC_PER_SEC);
+	}
+#endif
 
 	if (threshold >= huge_class_size)
 		return -EINVAL;
@@ -2341,6 +2375,9 @@ static ssize_t recompress_store(struct device *dev,
 	ret = len;
 	for (index = scan_start; index < scan_end; index++) {
 		int err = 0;
+#if defined(CONFIG_ZRAM_CHARON_SDDC_EXPERIMENTAL) && defined(CONFIG_ZRAM_TRACK_ENTRY_ACTIME)
+		ktime_t last_access = 0;
+#endif
 
 #ifdef CONFIG_ZRAM_CHARON_SDDC_EXPERIMENTAL
 		/* A bounded request may stop between complete slot transactions. */
@@ -2354,6 +2391,14 @@ static ssize_t recompress_store(struct device *dev,
 		if (!zram_allocated(zram, index))
 			goto next;
 
+#if defined(CONFIG_ZRAM_CHARON_SDDC_EXPERIMENTAL) && defined(CONFIG_ZRAM_TRACK_ENTRY_ACTIME)
+		if (idle_age) {
+			last_access = zram->table[index].ac_time;
+			/* Unknown or recently accessed pages are never candidates. */
+			if (!last_access || !ktime_after(age_cutoff, last_access))
+				goto next;
+		} else
+#endif
 		if (mode & RECOMPRESS_IDLE &&
 		    !zram_test_flag(zram, index, ZRAM_IDLE))
 			goto next;
@@ -2370,6 +2415,11 @@ static ssize_t recompress_store(struct device *dev,
 
 		err = zram_recompress(zram, index, page, threshold,
 				      prio, prio_max);
+#if defined(CONFIG_ZRAM_CHARON_SDDC_EXPERIMENTAL) && defined(CONFIG_ZRAM_TRACK_ENTRY_ACTIME)
+		/* An age-filtered recompression isn't application access. */
+		if (idle_age && !err)
+			zram->table[index].ac_time = last_access;
+#endif
 next:
 		zram_slot_unlock(zram, index);
 		if (err) {
@@ -2744,6 +2794,9 @@ static struct attribute *zram_disk_attrs[] = {
 	&dev_attr_recompress.attr,
 #ifdef CONFIG_ZRAM_CHARON_SDDC_EXPERIMENTAL
 	&dev_attr_charon_recompress_scan_max.attr,
+#ifdef CONFIG_ZRAM_TRACK_ENTRY_ACTIME
+	&dev_attr_charon_recompress_idle_age_max.attr,
+#endif
 #endif
 #endif
 	NULL,
