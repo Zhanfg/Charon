@@ -116,7 +116,50 @@ static unsigned char swap_byte(size_t off)
 	return (unsigned char)((off / 128 + off / PAGE_BYTES * 19) % 251);
 }
 
-static int swap_smoke(void)
+#define OWNER_CGROUP "/charon-owner-cg"
+
+struct swap_group {
+	char path[128];
+	int created;
+	int joined;
+	unsigned long long before_bytes;
+};
+
+static int group_memory(const struct swap_group *group, unsigned long long *value)
+{
+	char path[160], buf[80];
+
+	snprintf(path, sizeof(path), "%s/memory.current", group->path);
+	return read_text(path, buf, sizeof(buf)) || sscanf(buf, "%llu", value) != 1;
+}
+
+static int group_leave(struct swap_group *group)
+{
+	if (group->joined) {
+		if (write_text(OWNER_CGROUP "/cgroup.procs", "0"))
+			return -1;
+		group->joined = 0;
+	}
+	if (group->created) {
+		if (rmdir(group->path))
+			return -1;
+		group->created = 0;
+	}
+	return 0;
+}
+
+/* Remove the charging cgroup with the test mapping still resident and live. */
+static int group_retire(struct swap_group *group, size_t mapped_bytes)
+{
+	unsigned long long bytes;
+
+	if (!group->joined || group_memory(group, &bytes) ||
+	    bytes < group->before_bytes || bytes - group->before_bytes < mapped_bytes / 2)
+		return -1;
+	return group_leave(group);
+}
+
+static int swap_smoke(struct swap_group *retiring)
 {
 	enum { NR_PAGES = 128, MAP_BYTES = NR_PAGES * PAGE_BYTES };
 	static unsigned char hdr[PAGE_BYTES] __attribute__((aligned(PAGE_BYTES)));
@@ -153,6 +196,8 @@ static int swap_smoke(void)
 		goto out;
 	for (i = 0; i < MAP_BYTES; i++)
 		mapping[i] = swap_byte(i);
+	if (retiring && group_retire(retiring, MAP_BYTES))
+		goto out;
 
 	for (attempt = 0; attempt < 30; attempt++) {
 		if (madvise(mapping, MAP_BYTES, MADV_PAGEOUT))
@@ -204,51 +249,75 @@ out:
 }
 
 
-#define OWNER_CGROUP "/charon-owner-cg"
+
+static int owner_count(unsigned long long *value)
+{
+	char buf[80], more;
+
+	return attr_read("charon_swap_owner_stat", buf, sizeof(buf)) ||
+	       sscanf(buf, "observed=%llu %c", value, &more) != 1;
+}
+
+static int owner_group_trial(dev_t expected, const char *name, int retire)
+{
+	struct swap_group group = {0};
+	unsigned long long before, after;
+	char path[160];
+	struct stat dev;
+	int ret = -1;
+
+	if (owner_count(&before))
+		return -1;
+	snprintf(group.path, sizeof(group.path), OWNER_CGROUP "/%s", name);
+	if (mkdir(group.path, 0700))
+		return -1;
+	group.created = 1;
+	snprintf(path, sizeof(path), "%s/cgroup.procs", group.path);
+	if (write_text(path, "0"))
+		goto out;
+	group.joined = 1;
+	if (group_memory(&group, &group.before_bytes))
+		goto out;
+	fd = open(node, O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_DIRECT);
+	if (fd < 0 || fstat(fd, &dev) || !S_ISBLK(dev.st_mode) ||
+	    dev.st_rdev != expected || swap_smoke(retire ? &group : NULL))
+		goto out;
+	if (owner_count(&after) || (retire ? after != before : after <= before))
+		goto out;
+	ret = 0;
+out:
+	if (group_leave(&group))
+		ret = -1;
+	return ret;
+}
 
 static int owned_swap_smoke(dev_t expected)
 {
-	unsigned long long before, after;
-	int moved = 0, mounted = 0, child = 0, ret = -1;
-	char buf[80];
-	struct stat dev;
+	unsigned long long before;
+	int ret = -1;
 
-	if (attr_read("charon_swap_owner_stat", buf, sizeof(buf)) ||
-	    sscanf(buf, "observed=%llu", &before) != 1 || before != 0)
+	if (owner_count(&before) || before)
 		return -1; /* Raw disk writes and root-MemCG swap must not count. */
 	if (mkdir(OWNER_CGROUP, 0700))
 		return -1;
 	if (mount("none", OWNER_CGROUP, "cgroup2",
 		  MS_NODEV | MS_NOSUID | MS_NOEXEC, NULL))
 		goto out;
-	mounted = 1;
-	if (write_text(OWNER_CGROUP "/cgroup.subtree_control", "+memory") ||
-	    mkdir(OWNER_CGROUP "/test", 0700))
-		goto out;
-	child = 1;
-	if (write_text(OWNER_CGROUP "/test/cgroup.procs", "0"))
-		goto out;
-	moved = 1;
-
-	fd = open(node, O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_DIRECT);
-	if (fd < 0 || fstat(fd, &dev) || !S_ISBLK(dev.st_mode) ||
-	    dev.st_rdev != expected || swap_smoke())
-		goto out;
-	if (attr_read("charon_swap_owner_stat", buf, sizeof(buf)) ||
-	    sscanf(buf, "observed=%llu", &after) != 1 || after <= before)
-		goto out;
-	ret = 0;
+	if (!write_text(OWNER_CGROUP "/cgroup.subtree_control", "+memory") &&
+	    !owner_group_trial(expected, "test-a", 0) &&
+	    !owner_group_trial(expected, "test-b", 0) &&
+	    !owner_group_trial(expected, "test-retired", 1) &&
+	    !owner_group_trial(expected, "test-retired", 0))
+		ret = 0;
+	if (umount(OWNER_CGROUP))
+		ret = -1;
 out:
-	if (moved && write_text(OWNER_CGROUP "/cgroup.procs", "0"))
-		ret = -1;
-	if (child && rmdir(OWNER_CGROUP "/test"))
-		ret = -1;
-	if (mounted && umount(OWNER_CGROUP))
-		ret = -1;
 	if (rmdir(OWNER_CGROUP))
 		ret = -1;
-	if (!ret)
+	if (!ret) {
+		puts("CHARON_SDDC_OWNER_RETIRE_PASS");
 		puts("CHARON_SDDC_OWNER_PASS");
+	}
 	return ret;
 }
 
@@ -349,7 +418,7 @@ static int smoke(void)
 		}
 	}
 
-	if (swap_smoke()) {
+	if (swap_smoke(NULL)) {
 		fputs("CHARON_SDDC_SWAP_FAIL\n", stderr);
 		return -1;
 	}
