@@ -45,6 +45,7 @@
 #ifdef CONFIG_ZRAM_CHARON_WB_COMPRESSED
 #include <linux/device-mapper.h>
 #include "charon_wb_frame.h"
+#include "charon_wb_pack.h"
 #endif
 #ifdef CONFIG_ZRAM_CHARON_SDDC_SHADOW
 #include "charon_sddc_observer.h"
@@ -2020,6 +2021,50 @@ static void zram_wb_reference_test(struct kunit *test)
 
 
 #ifdef CONFIG_ZRAM_CHARON_WB_COMPRESSED
+static void zram_wb_packed_layout_test(struct kunit *test)
+{
+	static const u8 first[] = { 22, 33, 44 };
+	static const u8 second[] = { 55, 66, 77, 88 };
+	struct charon_pack_item items[] = {
+		{ first, 29, sizeof(first), 0 },
+		{ second, 11, sizeof(second), 1 },
+	};
+	const u8 *out = NULL;
+	u8 *block = kunit_kzalloc(test, CHARON_PACK_BLOCK, GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, block);
+	KUNIT_ASSERT_EQ(test, charon_pack_encode(block, CHARON_PACK_BLOCK,
+						 items, 2, 2), 0);
+	KUNIT_ASSERT_EQ(test, charon_pack_lookup(block, CHARON_PACK_BLOCK,
+						 11, sizeof(second), 1, 2, &out), 0);
+	KUNIT_EXPECT_EQ(test, memcmp(out, second, sizeof(second)), 0);
+	KUNIT_ASSERT_EQ(test, charon_pack_lookup(block, CHARON_PACK_BLOCK,
+						 29, sizeof(first), 0, 2, &out), 0);
+	KUNIT_EXPECT_EQ(test, memcmp(out, first, sizeof(first)), 0);
+	KUNIT_EXPECT_EQ(test, charon_pack_lookup(block, CHARON_PACK_BLOCK,
+						 11, sizeof(second), 0, 2, &out), -EILSEQ);
+	KUNIT_EXPECT_PTR_EQ(test, out, NULL);
+	KUNIT_EXPECT_EQ(test, charon_pack_lookup(block, CHARON_PACK_BLOCK - 1,
+						 11, sizeof(second), 1, 2, &out), -EILSEQ);
+	items[1].size = CHARON_PACK_BLOCK;
+	KUNIT_EXPECT_EQ(test, charon_pack_encode(block, CHARON_PACK_BLOCK,
+						 items, 2, 2), -ENOSPC);
+	items[1].size = sizeof(second);
+	items[1].index = items[0].index;
+	KUNIT_EXPECT_EQ(test, charon_pack_encode(block, CHARON_PACK_BLOCK,
+						 items, 2, 2), -EINVAL);
+	/* Failed encodes preserve the old block. */
+	KUNIT_ASSERT_EQ(test, charon_pack_lookup(block, CHARON_PACK_BLOCK,
+						 11, sizeof(second), 1, 2, &out), 0);
+	block[CHARON_PACK_HEADER + 4] ^= 1;
+	KUNIT_EXPECT_EQ(test, charon_pack_lookup(block, CHARON_PACK_BLOCK,
+						 11, sizeof(second), 1, 2, &out), -EILSEQ);
+	/* Recheck layout independent of the checksum. */
+	put_unaligned_le32(crc32_le(0, block, CHARON_PACK_CRC), block + CHARON_PACK_CRC);
+	KUNIT_EXPECT_EQ(test, charon_pack_lookup(block, CHARON_PACK_BLOCK,
+						 11, sizeof(second), 1, 2, &out), -EILSEQ);
+}
+
 static void zram_wb_frame_test(struct kunit *test)
 {
 	u8 buffer[128];
@@ -2045,6 +2090,7 @@ static void zram_wb_frame_test(struct kunit *test)
 static struct kunit_case zram_shadow_cases[] = {
 #ifdef CONFIG_ZRAM_CHARON_WB_COMPRESSED
 	KUNIT_CASE(zram_wb_frame_test),
+	KUNIT_CASE(zram_wb_packed_layout_test),
 #endif
 #ifdef CONFIG_ZRAM_CHARON_WB_LIFETIME
 	KUNIT_CASE(zram_wb_reference_test),
