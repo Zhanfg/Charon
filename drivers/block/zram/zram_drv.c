@@ -2021,6 +2021,91 @@ static void zram_wb_reference_test(struct kunit *test)
 
 
 #ifdef CONFIG_ZRAM_CHARON_WB_COMPRESSED
+/*
+ * Research pack ownership only: the writer has sole access to the block until
+ * I/O succeeds and all slots have been revalidated with their locks held.
+ * Success converts that writer reference to one credit per slot, before any
+ * slot becomes visible. This helper neither submits I/O nor publishes slots.
+ */
+struct zram_wb_pack_reservation {
+	unsigned long entry;
+	u8 slots;
+};
+
+static int zram_wb_pack_reserve(struct zram *zram,
+				struct zram_wb_pack_reservation *res, u8 count)
+{
+	if (res->entry || !charon_pack_count_valid(count))
+		return -EINVAL;
+	res->entry = alloc_block_bdev(zram);
+	if (!res->entry)
+		return -ENOSPC;
+	res->slots = count;
+	return 0;
+}
+
+static int zram_wb_pack_finish(struct zram *zram,
+			       struct zram_wb_pack_reservation *res,
+			       int io_error, bool slots_valid, unsigned long *entry)
+{
+	unsigned long block = res->entry;
+	u8 slots = res->slots;
+
+	*entry = 0;
+	if (!block || !charon_pack_count_valid(slots))
+		return -EINVAL;
+	res->entry = 0;
+	res->slots = 0;
+	if (io_error || !slots_valid) {
+		free_block_bdev(zram, block);
+		return io_error ? io_error : -EAGAIN;
+	}
+	refcount_add(slots - 1, &zram->wb_refs[block]);
+	*entry = block;
+	return 0;
+}
+
+static void zram_wb_packed_ownership_test(struct kunit *test)
+{
+	DECLARE_BITMAP(bits, 2) = { 0 };
+	refcount_t refs[2];
+	struct zram zram = { .nr_pages = 2, .bitmap = bits, .wb_refs = refs };
+	struct zram_wb_pack_reservation res = { };
+	struct zram_wb_pack_reservation second = { };
+	unsigned long entry;
+
+	KUNIT_ASSERT_EQ(test, zram_wb_pack_reserve(&zram, &res, 3), 0);
+	KUNIT_EXPECT_EQ(test, zram_wb_pack_reserve(&zram, &second, 2), -ENOSPC);
+	KUNIT_EXPECT_EQ(test, zram_wb_pack_finish(&zram, &res, -EIO, true, &entry), -EIO);
+	KUNIT_EXPECT_EQ(test, entry, 0UL);
+	KUNIT_EXPECT_EQ(test, atomic64_read(&zram.stats.bd_count), 0LL);
+	KUNIT_EXPECT_FALSE(test, test_bit(1, bits));
+
+	KUNIT_ASSERT_EQ(test, zram_wb_pack_reserve(&zram, &res, 3), 0);
+	KUNIT_EXPECT_EQ(test, zram_wb_pack_finish(&zram, &res, 0, false, &entry), -EAGAIN);
+	KUNIT_EXPECT_EQ(test, entry, 0UL);
+	KUNIT_EXPECT_EQ(test, atomic64_read(&zram.stats.bd_count), 0LL);
+
+	KUNIT_ASSERT_EQ(test, zram_wb_pack_reserve(&zram, &res, 3), 0);
+	KUNIT_ASSERT_EQ(test, zram_wb_pack_finish(&zram, &res, 0, true, &entry), 0);
+	KUNIT_ASSERT_EQ(test, entry, 1UL);
+	KUNIT_EXPECT_EQ(test, refcount_read(&refs[1]), 3U);
+	KUNIT_EXPECT_EQ(test, atomic64_read(&zram.stats.bd_count), 1LL);
+	KUNIT_EXPECT_EQ(test, zram_wb_pack_finish(&zram, &res, 0, true, &entry), -EINVAL);
+
+	KUNIT_ASSERT_TRUE(test, refcount_inc_not_zero(&refs[1])); /* active reader */
+	free_block_bdev(&zram, 1); /* three slot owners drop their credits */
+	free_block_bdev(&zram, 1);
+	free_block_bdev(&zram, 1);
+	KUNIT_EXPECT_TRUE(test, test_bit(1, bits));
+	KUNIT_EXPECT_EQ(test, refcount_read(&refs[1]), 1U);
+	KUNIT_EXPECT_EQ(test, atomic64_read(&zram.stats.bd_count), 1LL);
+	free_block_bdev(&zram, 1);
+	KUNIT_EXPECT_FALSE(test, test_bit(1, bits));
+	KUNIT_EXPECT_EQ(test, atomic64_read(&zram.stats.bd_count), 0LL);
+	KUNIT_EXPECT_FALSE(test, refcount_inc_not_zero(&refs[1]));
+}
+
 static void zram_wb_packed_layout_test(struct kunit *test)
 {
 	static const u8 first[] = { 22, 33, 44 };
@@ -2091,6 +2176,7 @@ static struct kunit_case zram_shadow_cases[] = {
 #ifdef CONFIG_ZRAM_CHARON_WB_COMPRESSED
 	KUNIT_CASE(zram_wb_frame_test),
 	KUNIT_CASE(zram_wb_packed_layout_test),
+	KUNIT_CASE(zram_wb_packed_ownership_test),
 #endif
 #ifdef CONFIG_ZRAM_CHARON_WB_LIFETIME
 	KUNIT_CASE(zram_wb_reference_test),
