@@ -321,6 +321,103 @@ out:
 	return ret;
 }
 
+
+struct zram_bytes {
+	unsigned long long logical, compressed, pool;
+};
+
+static int mm_bytes(struct zram_bytes *n)
+{
+	char buf[256];
+
+	return attr_read("mm_stat", buf, sizeof(buf)) ||
+	       sscanf(buf, "%llu %llu %llu", &n->logical, &n->compressed,
+		      &n->pool) != 3;
+}
+
+/* Deterministic mixed corpus, not a workload benchmark or app trace. */
+static void recompress_page(unsigned char *page, unsigned int slot)
+{
+	uint32_t x = UINT32_C(0x9e3779b9) ^ (slot + 1);
+	size_t i;
+
+	for (i = 0; i < PAGE_BYTES; i++) {
+		x ^= x << 13;
+		x ^= x >> 17;
+		x ^= x << 5;
+		switch (slot % 4) {
+		case 0:
+			page[i] = (unsigned char)(x & 7);
+			break;
+		case 1:
+			page[i] = (unsigned char)(x & 31);
+			break;
+		case 2:
+			page[i] = (i % 16 < 13) ? (unsigned char)(i / 128) :
+				  (unsigned char)x;
+			break;
+		default:
+			page[i] = (unsigned char)x;
+		}
+	}
+}
+
+static int recompress_trial(dev_t expected, const char *algo, int require_savings)
+{
+	enum { SLOTS = 256 };
+	static unsigned char written[PAGE_BYTES] __attribute__((aligned(PAGE_BYTES)));
+	static unsigned char readback[PAGE_BYTES] __attribute__((aligned(PAGE_BYTES)));
+	struct zram_bytes before, after;
+	char buf[512], selected[32], option[80];
+	struct stat dev;
+	size_t i;
+	int rc;
+
+	if (swap_active)
+		return -1;
+	snprintf(option, sizeof(option), "algo=%s priority=1", algo);
+	snprintf(selected, sizeof(selected), "[%s]", algo);
+	if (attr_read("comp_algorithm", buf, sizeof(buf)) || !strstr(buf, "[lz4]") ||
+	    attr_write("recomp_algorithm", option) ||
+	    attr_read("recomp_algorithm", buf, sizeof(buf)) || !strstr(buf, selected) ||
+	    attr_write("disksize", "16777216"))
+		return -1;
+	owned_dev = 1;
+
+	fd = open(node, O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_DIRECT);
+	if (fd < 0 || fstat(fd, &dev) || !S_ISBLK(dev.st_mode) || dev.st_rdev != expected)
+		return -1;
+
+	for (i = 0; i < SLOTS; i++) {
+		recompress_page(written, i);
+		if (pwrite(fd, written, PAGE_BYTES, i * PAGE_BYTES) != PAGE_BYTES)
+			return -1;
+	}
+	snprintf(option, sizeof(option), "type=idle algo=%s", algo);
+	if (mm_bytes(&before) || before.logical != SLOTS * PAGE_BYTES ||
+	    !before.compressed || !before.pool || attr_write("idle", "all") ||
+	    attr_write("recompress", option) || mm_bytes(&after) ||
+	    after.logical != before.logical || after.compressed > before.compressed ||
+	    (require_savings && after.compressed == before.compressed))
+		return -1;
+
+	for (i = 0; i < SLOTS; i++) {
+		recompress_page(written, i);
+		if (pread(fd, readback, PAGE_BYTES, i * PAGE_BYTES) != PAGE_BYTES ||
+		    memcmp(written, readback, PAGE_BYTES))
+			return -1;
+	}
+
+	printf("CHARON_NATIVE_RECOMP algo=%s slots=%d compressed=%llu->%llu pool=%llu->%llu\n",
+	       algo, SLOTS, before.compressed, after.compressed, before.pool, after.pool);
+	rc = close(fd);
+	fd = -1;
+	if (rc || attr_write("reset", "1"))
+		return -1;
+	owned_dev = 0;
+	return 0;
+}
+
 static int close_device(void)
 {
 	char num[24];
@@ -435,6 +532,12 @@ static int smoke(void)
 	    attr_read("charon_sddc_shadow_stat", buf, sizeof(buf)) ||
 	    strcmp(buf, "accepted=0 completed=0 stale=0 failed=0 full=0\n"))
 		return -1;
+	if (recompress_trial(makedev(maj, min), "zstd-page", 1) ||
+	    recompress_trial(makedev(maj, min), "lz4kd", 0)) {
+		fputs("CHARON_NATIVE_RECOMP_FAIL\n", stderr);
+		return -1;
+	}
+	puts("CHARON_NATIVE_RECOMP_PASS");
 	return 0;
 }
 
