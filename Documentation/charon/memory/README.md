@@ -27,3 +27,5 @@ The actual portable C helper is staged under drivers/block/zram, gated by CONFIG
 
 ## M04c: actual LZ4KD stream adapter
 Add a non-exported adapter invoking the existing legacy Crypto API LZ4KD transform on XOR pages; validate exact provider name, 4 KiB input and full decoded length. Admission uses independent compressed byte length minus explicit metadata budget and minimum gain (not yet zsmalloc physical class accounting). This is an internal helper, not a new registered compressor or a live slot integration. Existing caller must hold the transform lock and immutable base and supply disjoint buffers. Exact API names checked against this branch's crypto.h. No kernel build performed; KUnit/guest tests with actual provider, base pool and slot lifetime integration remain required.
+
+M02/M05 preparation: exact target patch applicability audit and concrete 6.6 porting checkpoints are recorded in patch-audit.json and PORTING.md. Two ACK compressed-writeback patches are preserved unmodified as references; no reclaim or writeback changes applied.
