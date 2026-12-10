@@ -36,6 +36,12 @@
 #undef CREATE_TRACE_POINTS
 #include <trace/hooks/mm.h>
 
+#ifdef CONFIG_CHARON_KCOMPRESSD_FIXTURE
+#define CREATE_TRACE_POINTS
+#include <trace/events/charon_kcompressd.h>
+#undef CREATE_TRACE_POINTS
+#endif
+
 static void __end_swap_bio_write(struct bio *bio)
 {
 	struct folio *folio = bio_first_folio_all(bio);
@@ -410,7 +416,8 @@ late_initcall(charon_compress_init);
 
 static bool charon_compress_submit(struct page *page,
 				  struct writeback_control *wbc,
-				  struct swap_info_struct *sis)
+				  struct swap_info_struct *sis,
+				  bool *full)
 {
 	struct folio *folio = page_folio(page);
 	struct charon_compress_job *job;
@@ -433,8 +440,10 @@ static bool charon_compress_submit(struct page *page,
 		if (!test_and_set_bit_lock(slot, &charon_compress_busy))
 			break;
 	}
-	if (i == CHARON_COMPRESS_SLOTS)
+	if (i == CHARON_COMPRESS_SLOTS) {
+		*full = true;
 		return false;
+	}
 
 	pinned = get_swap_device(page_swap_entry(page));
 	if (pinned != sis || !(READ_ONCE(sis->flags) & SWP_WRITEOK)) {
@@ -467,14 +476,16 @@ static bool charon_compress_submit(struct page *page,
 #else
 static inline bool charon_compress_submit(struct page *page,
 					 struct writeback_control *wbc,
-					 struct swap_info_struct *sis)
+					 struct swap_info_struct *sis,
+					 bool *full)
 {
 	return false;
 }
 #endif
 
 static void swap_writepage_bdev_sync(struct page *page,
-		struct writeback_control *wbc, struct swap_info_struct *sis)
+		struct writeback_control *wbc, struct swap_info_struct *sis,
+		bool full)
 {
 	struct bio_vec bv;
 	struct bio bio;
@@ -496,6 +507,10 @@ static void swap_writepage_bdev_sync(struct page *page,
 	submit_bio_wait(&bio);
 	charon_swap_owner_end(&owner);
 	__end_swap_bio_write(&bio);
+#ifdef CONFIG_CHARON_KCOMPRESSD_FIXTURE
+	if (full)
+		trace_charon_kcompressd_sync_fallback(blk_status_to_errno(bio.bi_status));
+#endif
 }
 
 static void swap_writepage_bdev_async(struct page *page,
@@ -534,8 +549,10 @@ void __swap_writepage(struct page *page, struct writeback_control *wbc)
 	if (sis_flags & SWP_FS_OPS)
 		swap_writepage_fs(page, wbc);
 	else if (sis_flags & SWP_SYNCHRONOUS_IO) {
-		if (!charon_compress_submit(page, wbc, sis))
-			swap_writepage_bdev_sync(page, wbc, sis);
+		bool full = false;
+
+		if (!charon_compress_submit(page, wbc, sis, &full))
+			swap_writepage_bdev_sync(page, wbc, sis, full);
 	} else
 		swap_writepage_bdev_async(page, wbc, sis);
 }
