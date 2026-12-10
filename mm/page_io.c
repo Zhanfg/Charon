@@ -26,12 +26,23 @@
 #include <linux/delayacct.h>
 #include <linux/zswap.h>
 #include <linux/charon_swap_owner.h>
+#ifdef CONFIG_CHARON_KCOMPRESSD_FIXTURE
+#include <linux/init.h>
+#include <linux/workqueue.h>
+#include <linux/sched/mm.h>
+#endif
 #include "swap.h"
 
 #undef CREATE_TRACE_POINTS
 #include <trace/hooks/mm.h>
 
-static void __end_swap_bio_write(struct bio *bio)
+#ifdef CONFIG_CHARON_KCOMPRESSD_FIXTURE
+#define CREATE_TRACE_POINTS
+#include <trace/events/charon_kcompressd.h>
+#undef CREATE_TRACE_POINTS
+#endif
+
+static void __end_swap_bio_write(struct bio *bio, const sector_t *charon_sector)
 {
 	struct folio *folio = bio_first_folio_all(bio);
 
@@ -50,12 +61,18 @@ static void __end_swap_bio_write(struct bio *bio)
 				     (unsigned long long)bio->bi_iter.bi_sector);
 		folio_clear_reclaim(folio);
 	}
+#ifdef CONFIG_CHARON_KCOMPRESSD_FIXTURE
+	if (charon_sector)
+		trace_charon_kcompressd_write_done(*charon_sector,
+			blk_status_to_errno(bio->bi_status), folio_test_dirty(folio),
+			folio_test_reclaim(folio), folio_test_writeback(folio));
+#endif
 	folio_end_writeback(folio);
 }
 
 static void end_swap_bio_write(struct bio *bio)
 {
-	__end_swap_bio_write(bio);
+	__end_swap_bio_write(bio, NULL);
 	bio_put(bio);
 }
 
@@ -331,8 +348,151 @@ static void swap_writepage_fs(struct page *page, struct writeback_control *wbc)
 		*wbc->swap_plug = sio;
 }
 
+#ifdef CONFIG_CHARON_KCOMPRESSD_FIXTURE
+/*
+ * Two independent, unbound ordered lanes. The static pool caps queued plus
+ * executing writes at eight; there is no allocator on the admission path.
+ */
+#define CHARON_COMPRESS_LANES	2
+#define CHARON_COMPRESS_SLOTS	8
+
+struct charon_compress_job {
+	struct work_struct work;
+	struct swap_info_struct *sis;
+	struct folio *folio;
+	struct bio bio;
+	struct bio_vec bv;
+};
+
+static struct charon_compress_job charon_compress_jobs[CHARON_COMPRESS_SLOTS];
+static struct workqueue_struct *charon_compress_lanes[CHARON_COMPRESS_LANES];
+static unsigned long charon_compress_busy;
+static atomic_t charon_compress_next = ATOMIC_INIT(0);
+static bool charon_compress_requested __initdata;
+static bool charon_compress_ready __ro_after_init;
+
+static int __init charon_compress_parse(char *s)
+{
+	return s ? kstrtobool(s, &charon_compress_requested) : -EINVAL;
+}
+early_param("charon.kcompressd_fixture", charon_compress_parse);
+
+static void charon_compress_run(struct work_struct *work)
+{
+	struct charon_compress_job *job =
+		container_of(work, struct charon_compress_job, work);
+	unsigned int slot = job - charon_compress_jobs;
+	unsigned int noio;
+	sector_t sector = job->bio.bi_iter.bi_sector;
+
+	noio = memalloc_noio_save();
+	submit_bio_wait(&job->bio);
+	memalloc_noio_restore(noio);
+	__end_swap_bio_write(&job->bio, &sector);
+	bio_uninit(&job->bio);
+	folio_put(job->folio);
+	put_swap_device(job->sis);
+	/* No dereferences of the job after publishing it as available. */
+	clear_bit_unlock(slot, &charon_compress_busy);
+}
+
+static int __init charon_compress_init(void)
+{
+	unsigned int i;
+
+	if (!charon_compress_requested)
+		return 0;
+
+	for (i = 0; i < CHARON_COMPRESS_SLOTS; i++)
+		INIT_WORK(&charon_compress_jobs[i].work, charon_compress_run);
+	for (i = 0; i < CHARON_COMPRESS_LANES; i++) {
+		charon_compress_lanes[i] = alloc_ordered_workqueue(
+			"charon-compress/%u", WQ_MEM_RECLAIM, i);
+		if (!charon_compress_lanes[i]) {
+			while (i)
+				destroy_workqueue(charon_compress_lanes[--i]);
+			return -ENOMEM;
+		}
+	}
+
+	/* Queues are permanent and have no runtime enable/disable transition. */
+	smp_store_release(&charon_compress_ready, true);
+	return 0;
+}
+late_initcall(charon_compress_init);
+
+static bool charon_compress_submit(struct page *page,
+				  struct writeback_control *wbc,
+				  struct swap_info_struct *sis,
+				  bool *full)
+{
+	struct folio *folio = page_folio(page);
+	struct charon_compress_job *job;
+	struct swap_info_struct *pinned;
+	unsigned int i, first, slot;
+
+	/* Pair with the init publication of all initialized jobs and lanes. */
+	if (!smp_load_acquire(&charon_compress_ready) ||
+	    wbc->sync_mode != WB_SYNC_NONE || PAGE_SIZE != 4096 ||
+	    folio_order(folio) ||
+	    bdev_is_partition(sis->bdev) ||
+	    strcmp(sis->bdev->bd_disk->disk_name, "zram0") ||
+	    !(READ_ONCE(sis->flags) & SWP_WRITEOK))
+		return false;
+
+	/* Try each slot once. On saturation use the original synchronous path. */
+	first = (unsigned int)atomic_inc_return(&charon_compress_next);
+	for (i = 0; i < CHARON_COMPRESS_SLOTS; i++) {
+		slot = (first + i) % CHARON_COMPRESS_SLOTS;
+		if (!test_and_set_bit_lock(slot, &charon_compress_busy))
+			break;
+	}
+	if (i == CHARON_COMPRESS_SLOTS) {
+		*full = true;
+		return false;
+	}
+
+	pinned = get_swap_device(page_swap_entry(page));
+	if (pinned != sis || !(READ_ONCE(sis->flags) & SWP_WRITEOK)) {
+		if (pinned)
+			put_swap_device(pinned);
+		clear_bit_unlock(slot, &charon_compress_busy);
+		return false;
+	}
+
+	job = &charon_compress_jobs[slot];
+	job->sis = pinned;
+	job->folio = folio;
+	folio_get(folio);
+
+	bio_init(&job->bio, sis->bdev, &job->bv, 1,
+		 REQ_OP_WRITE | REQ_SWAP | wbc_to_write_flags(wbc));
+	job->bio.bi_iter.bi_sector = swap_page_sector(page);
+	__bio_add_page(&job->bio, page, PAGE_SIZE, 0);
+	bio_associate_blkg_from_page(&job->bio, folio);
+	count_swpout_vm_event(folio);
+	folio_start_writeback(folio);
+	folio_unlock(folio);
+	/*
+	 * Only the slot owner queues this work. The worker releases the slot
+	 * after its I/O and ref drops; reuse always targets the same lane.
+	 */
+	queue_work(charon_compress_lanes[slot % CHARON_COMPRESS_LANES], &job->work);
+	return true;
+}
+#else
+static inline bool charon_compress_submit(struct page *page,
+					 struct writeback_control *wbc,
+					 struct swap_info_struct *sis,
+					 bool *full)
+{
+	return false;
+}
+#endif
+
 static void swap_writepage_bdev_sync(struct page *page,
-		struct writeback_control *wbc, struct swap_info_struct *sis)
+		struct writeback_control *wbc, struct swap_info_struct *sis,
+		bool full)
 {
 	struct bio_vec bv;
 	struct bio bio;
@@ -353,7 +513,11 @@ static void swap_writepage_bdev_sync(struct page *page,
 
 	submit_bio_wait(&bio);
 	charon_swap_owner_end(&owner);
-	__end_swap_bio_write(&bio);
+	__end_swap_bio_write(&bio, NULL);
+#ifdef CONFIG_CHARON_KCOMPRESSD_FIXTURE
+	if (full)
+		trace_charon_kcompressd_sync_fallback(blk_status_to_errno(bio.bi_status));
+#endif
 }
 
 static void swap_writepage_bdev_async(struct page *page,
@@ -391,9 +555,12 @@ void __swap_writepage(struct page *page, struct writeback_control *wbc)
 	trace_android_vh_swap_writepage(&sis_flags, page);
 	if (sis_flags & SWP_FS_OPS)
 		swap_writepage_fs(page, wbc);
-	else if (sis_flags & SWP_SYNCHRONOUS_IO)
-		swap_writepage_bdev_sync(page, wbc, sis);
-	else
+	else if (sis_flags & SWP_SYNCHRONOUS_IO) {
+		bool full = false;
+
+		if (!charon_compress_submit(page, wbc, sis, &full))
+			swap_writepage_bdev_sync(page, wbc, sis, full);
+	} else
 		swap_writepage_bdev_async(page, wbc, sis);
 }
 
