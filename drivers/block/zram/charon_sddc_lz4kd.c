@@ -8,6 +8,9 @@
 #include <linux/errno.h>
 #include <linux/mm.h>
 #include <linux/string.h>
+#ifdef CONFIG_ZRAM_CHARON_SDDC_DELTA_FIXTURE
+#include <linux/lz4kd.h>
+#endif
 #include "charon_sddc_delta.h"
 #include "charon_sddc_lz4kd.h"
 
@@ -121,7 +124,7 @@ int charon_sddc_lz4kd_admit(struct charon_sddc_pool *pool,
 			payload, len, &sig, out);
 }
 
-static int load_base(struct crypto_comp *tfm, struct charon_sddc_base *base,
+static int load_base(const struct sddc_codec *codec, struct charon_sddc_base *base,
 		     u8 *raw, u64 *generation)
 {
 	unsigned int len;
@@ -132,7 +135,7 @@ static int load_base(struct crypto_comp *tfm, struct charon_sddc_base *base,
 	payload = charon_sddc_base_payload(base, &len, &crc, generation);
 	if (!len || len >= PAGE_SIZE)
 		return -EIO;
-	ret = decompress_page(tfm, payload, len, raw);
+	ret = codec->decompress(codec->ctx, payload, len, raw);
 	if (ret)
 		return ret;
 	if ((crc32_le(~0U, raw, PAGE_SIZE) ^ ~0U) != crc)
@@ -180,7 +183,7 @@ int charon_sddc_lz4kd_select(struct charon_sddc_pool *pool,
 	n = charon_sddc_pool_ranked(pool, domain, tag, &sig, candidates,
 				    ARRAY_SIZE(candidates));
 	for (i = 0; i < n; i++) {
-		ret = load_base(tfm, candidates[i], raw, &gen);
+		ret = load_base(&codec, candidates[i], raw, &gen);
 		if (ret)
 			goto fail;
 		ret = charon_sddc_lz4kd_try(tfm, raw, page, scratch, trial,
@@ -218,24 +221,68 @@ fail:
 	return ret;
 }
 
+static int read_base_with_codec(const struct sddc_codec *codec,
+				struct charon_sddc_base *base, u64 expected_gen,
+				const u8 *frame, unsigned int len,
+				u8 *raw, u8 *scratch, u8 *page)
+{
+	u64 gen;
+	int ret;
+
+	if (!base || !raw || !scratch || !page || !frame)
+		return -EINVAL;
+	ret = load_base(codec, base, raw, &gen);
+	if (ret)
+		return ret;
+	if (gen != expected_gen)
+		return -ESTALE;
+	return charon_sddc_decode(raw, codec, frame, len, scratch, page);
+}
+
 int charon_sddc_lz4kd_read_base(struct crypto_comp *tfm,
 				struct charon_sddc_base *base, u64 expected_gen,
 				const u8 *frame, unsigned int len,
 				u8 *raw, u8 *scratch, u8 *page)
 {
 	struct sddc_codec codec;
-	u64 gen;
-	int ret;
+	int ret = init_codec(&codec, tfm);
 
-	if (!base || !raw || !scratch || !page || !frame)
-		return -EINVAL;
-	ret = init_codec(&codec, tfm);
 	if (ret)
 		return ret;
-	ret = load_base(tfm, base, raw, &gen);
-	if (ret)
-		return ret;
-	if (gen != expected_gen)
-		return -ESTALE;
-	return charon_sddc_decode(raw, &codec, frame, len, scratch, page);
+	return read_base_with_codec(&codec, base, expected_gen, frame, len,
+				    raw, scratch, page);
 }
+
+#ifdef CONFIG_ZRAM_CHARON_SDDC_DELTA_FIXTURE
+/*
+ * Match the in-tree generic crypto decoder's framing. The decoder itself
+ * needs no encode state; keep the same length and output-size checks.
+ */
+static int decode_generic(void *ctx, const u8 *src, unsigned int len, u8 *dst)
+{
+	if (!len)
+		return -EINVAL;
+	if (src[0] == 0xff) {
+		if (len != SDDC_PAGE_SIZE + 1)
+			return -EINVAL;
+		memcpy(dst, src + 1, SDDC_PAGE_SIZE);
+		return 0;
+	}
+	if (src[0] != 0)
+		return -EINVAL;
+	return lz4kd_decode(src, dst, len, SDDC_PAGE_SIZE) == SDDC_PAGE_SIZE ?
+		0 : -EINVAL;
+}
+
+int charon_sddc_lz4kd_read_base_generic(struct charon_sddc_base *base,
+					u64 expected_gen, const u8 *frame,
+					unsigned int len, u8 *raw, u8 *scratch, u8 *page)
+{
+	static const struct sddc_codec codec = {
+		.decompress = decode_generic,
+	};
+
+	return read_base_with_codec(&codec, base, expected_gen, frame, len,
+				    raw, scratch, page);
+}
+#endif

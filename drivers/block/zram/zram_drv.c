@@ -45,7 +45,6 @@
 #include "zram_drv.h"
 #ifdef CONFIG_ZRAM_CHARON_SDDC_DELTA_FIXTURE
 #include <linux/crypto.h>
-#include <linux/lz4kd.h>
 #include "charon_sddc_delta.h"
 #include "charon_sddc_lz4kd.h"
 #include "charon_sddc_record.h"
@@ -124,7 +123,6 @@ struct zram_sddc_delta_fixture {
 	struct charon_sddc_pool pool;
 	struct charon_sddc_budget budget;
 	struct charon_sddc_slot slot;
-	struct crypto_comp *tfm;
 	u8 *read_workspace;
 };
 
@@ -134,8 +132,6 @@ static void zram_sddc_delta_destroy(struct zram_sddc_delta_fixture *d)
 		return;
 	charon_sddc_record_put(d->slot.record);
 	WARN_ON_ONCE(charon_sddc_pool_close(&d->pool));
-	if (!IS_ERR_OR_NULL(d->tfm))
-		crypto_free_comp(d->tfm);
 	kfree_sensitive(d->read_workspace);
 	kfree(d);
 }
@@ -2723,11 +2719,11 @@ static int zram_read_from_zspool(struct zram *zram, struct page *page,
 	if (zram_sddc_is_delta(zram, index)) {
 		struct zram_sddc_delta_fixture *d = zram->sddc_delta;
 
-		/* The target slot lock serializes the private transform and scratch. */
+		/* The target slot lock serializes its preallocated scratch. */
 		dst = kmap_local_page(page);
-		ret = charon_sddc_record_read(d->slot.record, d->tfm,
-					      d->read_workspace,
-					      d->read_workspace + PAGE_SIZE, dst);
+		ret = charon_sddc_record_read_generic(d->slot.record,
+						      d->read_workspace,
+						      d->read_workspace + PAGE_SIZE, dst);
 		kunmap_local(dst);
 		return ret;
 	}
@@ -4070,6 +4066,7 @@ static int zram_sddc_delta_run(struct zram *zram)
 {
 	struct zram_delta_snapshot snap[2];
 	struct zram_sddc_delta_fixture *d;
+	struct crypto_comp *tfm = NULL;
 	struct charon_sddc_base *base = NULL;
 	struct charon_sddc_record *record = NULL;
 	struct page *page;
@@ -4100,9 +4097,9 @@ static int zram_sddc_delta_run(struct zram *zram)
 	if (!page || !work || !d->read_workspace)
 		goto free;
 	stage = "alloc_codec";
-	d->tfm = crypto_alloc_comp("lz4kd-generic", 0, 0);
-	if (IS_ERR(d->tfm)) {
-		ret = PTR_ERR(d->tfm);
+	tfm = crypto_alloc_comp("lz4kd-generic", 0, 0);
+	if (IS_ERR(tfm)) {
+		ret = PTR_ERR(tfm);
 		goto free;
 	}
 
@@ -4124,17 +4121,17 @@ static int zram_sddc_delta_run(struct zram *zram)
 		goto free;
 	}
 	stage = "base_compress";
-	ret = crypto_comp_compress(d->tfm, left, PAGE_SIZE, payload, &compressed);
+	ret = crypto_comp_compress(tfm, left, PAGE_SIZE, payload, &compressed);
 	if (ret)
 		goto free;
 	stage = "base_admit";
-	ret = charon_sddc_lz4kd_admit(&d->pool, d->tfm, ZRAM_DELTA_DOMAIN, 1,
+	ret = charon_sddc_lz4kd_admit(&d->pool, tfm, ZRAM_DELTA_DOMAIN, 1,
 				     left, payload, compressed, scratch, &base);
 	if (ret)
 		goto free;
 	charon_sddc_base_payload(base, &base_len, &crc, &base_generation);
 	stage = "encode";
-	ret = charon_sddc_lz4kd_try(d->tfm, left, right, scratch, frame,
+	ret = charon_sddc_lz4kd_try(tfm, left, right, scratch, frame,
 				   PAGE_SIZE, snap[1].size, 128, 32, &used);
 	if (ret)
 		goto free;
@@ -4152,15 +4149,26 @@ static int zram_sddc_delta_run(struct zram *zram)
 		goto free;
 	}
 	stage = "reconstruct";
-	ret = charon_sddc_record_read(record, d->tfm, d->read_workspace,
+	ret = charon_sddc_record_read(record, tfm, d->read_workspace,
 				      scratch, expected);
 	if (ret || memcmp(expected, right, PAGE_SIZE)) {
 		ret = -EIO;
 		goto free;
 	}
+	stage = "direct_decoder_check";
+	ret = charon_sddc_record_read_generic(record, d->read_workspace, scratch, expected);
+	if (ret || memcmp(expected, right, PAGE_SIZE)) {
+		ret = -EIO;
+		goto free;
+	}
+	/* Record readers cannot depend on the transient encode transform. */
+	crypto_free_comp(tfm);
+	tfm = NULL;
 	stage = "publish";
 	ret = zram_delta_publish(zram, d, record, snap, used);
 free:
+	if (!IS_ERR_OR_NULL(tfm))
+		crypto_free_comp(tfm);
 	if (ret && ret != -ENODATA)
 		pr_info("scratch Delta rejected: stage=%s error=%d\n", stage, ret);
 	charon_sddc_record_put(record);
@@ -4214,7 +4222,6 @@ static ssize_t charon_sddc_delta_stat_show(struct device *dev,
 	struct zram *zram = dev_to_zram(dev);
 	struct zram_sddc_delta_fixture *d;
 	size_t context = 0, workspace = 0, base = 0, record = 0;
-	size_t transform = 0, encode_vmalloc = 0;
 	u64 zsmalloc_pages = 0;
 
 	if (strcmp(zram->disk->disk_name, "zram1"))
@@ -4229,24 +4236,16 @@ static ssize_t charon_sddc_delta_stat_show(struct device *dev,
 		workspace = ksize(d->read_workspace);
 		base = d->pool.bytes;
 		record = atomic_long_read(&d->budget.bytes);
-		/*
-		 * This exact legacy comp allocation returns the start of the
-		 * tfm slab object. Its generic codec also vmallocs encode state.
-		 * The page-rounded payload excludes vmalloc bookkeeping.
-		 */
-		transform = ksize(crypto_comp_tfm(d->tfm));
-		encode_vmalloc = PAGE_ALIGN(lz4kd_encode_state_bytes_min());
 		zram_slot_unlock(zram, ZRAM_DELTA_SLOT);
 	}
 	up_read(&zram->init_lock);
 	return sysfs_emit(buf,
 			  "zsmalloc_backing_bytes=%llu delta_context_slab_bytes=%zu "
 			  "delta_read_slab_bytes=%zu delta_base_slab_bytes=%zu "
-			  "delta_record_slab_bytes=%zu delta_transform_slab_bytes=%zu "
-			  "delta_encoder_pages_bytes=%zu delta_owned_lower_bound_bytes=%zu\n",
+			  "delta_record_slab_bytes=%zu delta_transform_slab_bytes=0 "
+			  "delta_encoder_pages_bytes=0 delta_owned_lower_bound_bytes=%zu\n",
 			  zsmalloc_pages << PAGE_SHIFT, context, workspace, base,
-			  record, transform, encode_vmalloc,
-			  context + workspace + base + record + transform + encode_vmalloc);
+			  record, context + workspace + base + record);
 }
 static DEVICE_ATTR(charon_sddc_delta_stat, 0400, charon_sddc_delta_stat_show, NULL);
 #endif

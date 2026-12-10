@@ -108,6 +108,18 @@ int charon_sddc_record_read(struct charon_sddc_record *record,
 			raw, scratch, page);
 }
 
+#ifdef CONFIG_ZRAM_CHARON_SDDC_DELTA_FIXTURE
+int charon_sddc_record_read_generic(struct charon_sddc_record *record,
+				    u8 *raw, u8 *scratch, u8 *page)
+{
+	if (!record)
+		return -EINVAL;
+	return charon_sddc_lz4kd_read_base_generic(record->base,
+			record->base_generation, record->frame, record->len,
+			raw, scratch, page);
+}
+#endif
+
 struct charon_sddc_record *charon_sddc_slot_snapshot(struct charon_sddc_slot *slot)
 {
 	charon_sddc_record_get(slot->record);

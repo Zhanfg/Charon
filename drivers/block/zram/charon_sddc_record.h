@@ -30,6 +30,10 @@ void charon_sddc_record_get(struct charon_sddc_record *record);
 void charon_sddc_record_put(struct charon_sddc_record *record);
 int charon_sddc_record_read(struct charon_sddc_record *record,
 			  struct crypto_comp *tfm, u8 *raw, u8 *scratch, u8 *page);
+#ifdef CONFIG_ZRAM_CHARON_SDDC_DELTA_FIXTURE
+int charon_sddc_record_read_generic(struct charon_sddc_record *record,
+				    u8 *raw, u8 *scratch, u8 *page);
+#endif
 /* Caller holds slot lock. Return an owned snapshot or NULL. */
 struct charon_sddc_record *charon_sddc_slot_snapshot(struct charon_sddc_slot *slot);
 /* New record remains caller-owned. The slot gains a separate ref only
