@@ -750,6 +750,12 @@ struct zram_wb_read_ctx {
 	u16 size;
 	u8 priority;
 	bool packed;
+#ifdef CONFIG_ZRAM_CHARON_WB_PACK_FIXTURE
+	struct page *peer_page;
+	u32 peer_index;
+	u16 peer_size;
+	u8 peer_priority;
+#endif
 #endif
 };
 
@@ -784,9 +790,10 @@ static int zram_wb_decode_payload(const u8 *block, u32 index, u16 size,
 	return ret;
 }
 
-static void zram_wb_decode_work(struct work_struct *work)
+static int zram_wb_decode_page(struct zram_wb_read_ctx *ctx,
+			      struct page *destination, u32 index, u16 size,
+			      u8 priority)
 {
-	struct zram_wb_read_ctx *ctx = container_of(work, struct zram_wb_read_ctx, work);
 	struct zram *zram = ctx->zram;
 	struct zcomp_strm *stream;
 	struct zcomp *comp;
@@ -795,23 +802,40 @@ static void zram_wb_decode_work(struct work_struct *work)
 	int ret;
 
 	src = kmap_local_page(ctx->bounce);
-	ret = zram_wb_decode_payload(src, ctx->index, ctx->size, ctx->priority,
-				     ctx->packed, &payload);
-	comp = ctx->priority < ZRAM_MAX_COMPS ? zram->comps[ctx->priority] : NULL;
+	ret = zram_wb_decode_payload(src, index, size, priority, ctx->packed, &payload);
+	comp = priority < ZRAM_MAX_COMPS ? zram->comps[priority] : NULL;
 	if (!ret && !comp)
 		ret = -EILSEQ;
 	if (!ret) {
 		stream = zcomp_stream_get(comp);
-		dst = kmap_local_page(ctx->destination);
-		ret = zcomp_decompress(stream, payload, ctx->size, dst);
+		dst = kmap_local_page(destination);
+		ret = zcomp_decompress(stream, payload, size, dst);
 		kunmap_local(dst);
 		zcomp_stream_put(comp);
 	}
 	kunmap_local(src);
 	if (!ret)
-		flush_dcache_page(ctx->destination);
+		flush_dcache_page(destination);
 	else
 		atomic64_inc(&zram->stats.failed_reads);
+	return ret;
+}
+
+static void zram_wb_decode_work(struct work_struct *work)
+{
+	struct zram_wb_read_ctx *ctx = container_of(work, struct zram_wb_read_ctx, work);
+	int ret;
+
+	ret = zram_wb_decode_page(ctx, ctx->destination, ctx->index, ctx->size, ctx->priority);
+#ifdef CONFIG_ZRAM_CHARON_WB_PACK_FIXTURE
+	if (ctx->peer_page) {
+		int peer = zram_wb_decode_page(ctx, ctx->peer_page, ctx->peer_index,
+					       ctx->peer_size, ctx->peer_priority);
+
+		if (!ret)
+			ret = peer;
+	}
+#endif
 	zram_wb_finish_read(ctx, errno_to_blk_status(ret));
 }
 #endif
@@ -2723,6 +2747,9 @@ retry:
 			ctx->packed = zram_test_flag(zram, index, ZRAM_WB_PACKED);
 			ctx->index = index;
 			ctx->priority = zram_get_priority(zram, index);
+#ifdef CONFIG_ZRAM_CHARON_WB_PACK_FIXTURE
+			ctx->peer_page = NULL;
+#endif
 		}
 #endif
 		zram_slot_unlock(zram, index);
@@ -3343,11 +3370,78 @@ static void zram_bio_discard(struct zram *zram, struct bio *bio)
 	bio_endio(bio);
 }
 
+#ifdef CONFIG_ZRAM_CHARON_WB_PACK_FIXTURE
+/*
+ * Restrict this first batch-in experiment to the two scratch fixture slots.
+ * Both records are snapshotted under slot locks; the immutable frame retains
+ * one backing reference until both destination pages complete. No cache.
+ */
+static bool zram_wb_try_read_pair(struct zram *zram, struct bio *bio)
+{
+	struct bvec_iter iter = bio->bi_iter;
+	struct zram_wb_read_ctx *ctx;
+	struct bio_vec first, peer;
+	unsigned long entry;
+
+	if (iter.bi_size != 2 * PAGE_SIZE ||
+	    iter.bi_sector != SECTORS_PER_PAGE || !zram->disk->first_minor)
+		return false;
+	first = bio_iter_iovec(bio, iter);
+	if (first.bv_len != PAGE_SIZE || first.bv_offset)
+		return false;
+	bio_advance_iter_single(bio, &iter, PAGE_SIZE);
+	peer = bio_iter_iovec(bio, iter);
+	if (peer.bv_len != PAGE_SIZE || peer.bv_offset || peer.bv_page == first.bv_page)
+		return false;
+	ctx = kmalloc(sizeof(*ctx), GFP_NOIO);
+	if (!ctx)
+		return false;
+	zram_slot_lock(zram, 1);
+	if (!zram_slot_trylock(zram, 2))
+		goto unlock_first;
+	if (!zram_test_flag(zram, 1, ZRAM_WB) || !zram_test_flag(zram, 2, ZRAM_WB) ||
+	    !zram_test_flag(zram, 1, ZRAM_WB_PACKED) || !zram_test_flag(zram, 2, ZRAM_WB_PACKED))
+		goto unlock_both;
+	entry = zram_get_element(zram, 1);
+	if (!entry || entry >= zram->nr_pages || zram_get_element(zram, 2) != entry ||
+	    !refcount_inc_not_zero(&zram->wb_refs[entry]))
+		goto unlock_both;
+	ctx->index = 1;
+	ctx->size = zram_get_obj_size(zram, 1);
+	ctx->priority = zram_get_priority(zram, 1);
+	ctx->packed = true;
+	ctx->peer_page = peer.bv_page;
+	ctx->peer_index = 2;
+	ctx->peer_size = zram_get_obj_size(zram, 2);
+	ctx->peer_priority = zram_get_priority(zram, 2);
+	zram_accessed(zram, 1);
+	zram_accessed(zram, 2);
+	zram_slot_unlock(zram, 2);
+	zram_slot_unlock(zram, 1);
+
+	if (read_from_bdev_pinned(zram, first.bv_page, entry, bio, ctx) < 0) {
+		atomic64_inc(&zram->stats.failed_reads);
+		bio->bi_status = BLK_STS_IOERR;
+	}
+	return true;
+unlock_both:
+	zram_slot_unlock(zram, 2);
+unlock_first:
+	zram_slot_unlock(zram, 1);
+	kfree(ctx);
+	return false;
+}
+#endif
+
 static void zram_bio_read(struct zram *zram, struct bio *bio)
 {
 	unsigned long start_time = bio_start_io_acct(bio);
 	struct bvec_iter iter = bio->bi_iter;
 
+#ifdef CONFIG_ZRAM_CHARON_WB_PACK_FIXTURE
+	if (zram_wb_try_read_pair(zram, bio))
+		goto finish;
+#endif
 	do {
 		u32 index = iter.bi_sector >> SECTORS_PER_PAGE_SHIFT;
 		u32 offset = (iter.bi_sector & (SECTORS_PER_PAGE - 1)) <<
@@ -3370,6 +3464,9 @@ static void zram_bio_read(struct zram *zram, struct bio *bio)
 		bio_advance_iter_single(bio, &iter, bv.bv_len);
 	} while (iter.bi_size);
 
+#ifdef CONFIG_ZRAM_CHARON_WB_PACK_FIXTURE
+finish:
+#endif
 	bio_end_io_acct(bio, start_time);
 	bio_endio(bio);
 }

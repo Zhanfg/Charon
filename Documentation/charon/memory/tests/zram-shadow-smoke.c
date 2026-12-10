@@ -1072,6 +1072,36 @@ static int packed_pair_comparison(dev_t expected)
 	return 0;
 }
 
+static int packed_aligned_batch_read(dev_t expected)
+{
+	unsigned char want[2][PAGE_BYTES] __attribute__((aligned(PAGE_BYTES)));
+	unsigned char got[2][PAGE_BYTES] __attribute__((aligned(PAGE_BYTES)));
+	unsigned long long blocks, reads, writes, before_reads, before_writes;
+	uint64_t range[2] = { PAGE_BYTES, 2 * PAGE_BYTES };
+	struct stat st;
+	int closed;
+
+	if (fd < 0 || bd_numbers(&blocks, &before_reads, &before_writes) || blocks)
+		return -1;
+	for (unsigned int i = 0; i < 2; ++i) {
+		recompress_page(want[i], i * 4 + 2);
+		if (pwrite(fd, want[i], PAGE_BYTES, (i + 1) * PAGE_BYTES) != PAGE_BYTES)
+			return -1;
+	}
+	closed = close(fd);
+	fd = -1;
+	if (closed || attr_write("charon_pack_fixture", "1"))
+		return -1;
+	fd = open(node, O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_DIRECT);
+	if (fd < 0 || fstat(fd, &st) || !S_ISBLK(st.st_mode) || st.st_rdev != expected ||
+	    pread(fd, got, sizeof(got), PAGE_BYTES) != sizeof(got) ||
+	    memcmp(got, want, sizeof(want)) || bd_numbers(&blocks, &reads, &writes) ||
+	    blocks != 1 || reads != before_reads + 1 || writes != before_writes + 1 ||
+	    ioctl(fd, BLKDISCARD, range) || bd_numbers(&blocks, &reads, &writes) || blocks)
+		return -1;
+	return 0;
+}
+
 static int failed_read_count(unsigned long long *count)
 {
 	char stat[128];
@@ -1416,6 +1446,9 @@ static int encrypted_writeback_smoke(dev_t expected)
 	stage = "packed-matched-comparison";
 	if (packed_pair_comparison(expected))
 		goto done;
+	stage = "packed-aligned-batch-read";
+	if (packed_aligned_batch_read(expected))
+		goto done;
 	stage = "packed-corruption";
 	if (packed_corruption_smoke(mapped, (dev_t)m.io.dev, expected))
 		goto done;
@@ -1461,6 +1494,7 @@ done:
 	printf("CHARON_PACKED_PEER_PASS exact_reads=%u physical_writes=1 retained_and_freed=1\n",
 	       (unsigned int)PACK_PEER_READS);
 	puts("CHARON_PACKED_CORRUPTION_PASS rejected_reads=2 healthy_reads=2 final_release=1");
+	puts("CHARON_PACKED_BATCH_READ_PASS pages=2 backing_reads=1 exact_readback=1 final_release=1");
 	return 0;
 }
 
