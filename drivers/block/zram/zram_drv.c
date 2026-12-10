@@ -120,13 +120,29 @@ static void zram_slot_unlock(struct zram *zram, u32 index)
 #define ZRAM_DELTA_FIRST 2U
 #define ZRAM_DELTA_MAX 32U
 #define ZRAM_DELTA_DOMAIN 1U
+#define ZRAM_DELTA_READ_LANES 2U
+
+struct zram_delta_read_lane {
+	spinlock_t lock;
+	u8 *workspace;
+};
+
+static bool charon_delta_dual_read __ro_after_init;
+
+static int __init charon_delta_dual_setup(char *str)
+{
+	return str ? kstrtobool(str, &charon_delta_dual_read) : -EINVAL;
+}
+early_param("charon_sddc_dual_read_test", charon_delta_dual_setup);
+
 struct zram_sddc_delta_fixture {
 	struct charon_sddc_pool pool;
 	struct charon_sddc_budget budget;
 	struct charon_sddc_slot slots[ZRAM_DELTA_MAX];
 	spinlock_t state_lock;
 	unsigned int count;
-	u8 *read_workspace;
+	unsigned int nr_lanes;
+	struct zram_delta_read_lane read[ZRAM_DELTA_READ_LANES];
 };
 
 static void zram_sddc_delta_destroy(struct zram_sddc_delta_fixture *d)
@@ -138,7 +154,8 @@ static void zram_sddc_delta_destroy(struct zram_sddc_delta_fixture *d)
 	for (i = 0; i < d->count; i++)
 		charon_sddc_record_put(d->slots[i].record);
 	WARN_ON_ONCE(charon_sddc_pool_close(&d->pool));
-	kfree_sensitive(d->read_workspace);
+	for (i = 0; i < d->nr_lanes; i++)
+		kfree_sensitive(d->read[i].workspace);
 	kfree(d);
 }
 #endif
@@ -2733,14 +2750,16 @@ static int zram_read_from_zspool(struct zram *zram, struct page *page,
 	if (zram_sddc_is_delta(zram, index)) {
 		struct zram_sddc_delta_fixture *d = zram->sddc_delta;
 
-		/* Slot lock first; there is one scratch page per fixture. */
-		spin_lock(&d->state_lock);
+		unsigned int slot = index - ZRAM_DELTA_FIRST;
+		struct zram_delta_read_lane *lane = &d->read[slot % d->nr_lanes];
+
+		/* Slot lock pins the record and its base; only scratch needs the lane lock. */
+		spin_lock(&lane->lock);
 		dst = kmap_local_page(page);
-		ret = charon_sddc_record_read_generic(
-			d->slots[index - ZRAM_DELTA_FIRST].record,
-			d->read_workspace, NULL, dst);
+		ret = charon_sddc_record_read_generic(d->slots[slot].record,
+						      lane->workspace, NULL, dst);
 		kunmap_local(dst);
-		spin_unlock(&d->state_lock);
+		spin_unlock(&lane->lock);
 		return ret;
 	}
 #endif
@@ -4117,9 +4136,15 @@ static int zram_sddc_delta_run(struct zram *zram, unsigned int count)
 	page = alloc_page(GFP_NOIO);
 	/* LZ4KD checks its worst-case bound before it tries to encode. */
 	work = kvzalloc(7 * PAGE_SIZE, GFP_NOIO);
-	d->read_workspace = kmalloc(PAGE_SIZE, GFP_NOIO);
-	if (!page || !work || !d->read_workspace)
+	d->nr_lanes = charon_delta_dual_read ? ZRAM_DELTA_READ_LANES : 1;
+	if (!page || !work)
 		goto free;
+	for (i = 0; i < d->nr_lanes; i++) {
+		spin_lock_init(&d->read[i].lock);
+		d->read[i].workspace = kmalloc(PAGE_SIZE, GFP_NOIO);
+		if (!d->read[i].workspace)
+			goto free;
+	}
 	stage = "alloc_codec";
 	tfm = crypto_alloc_comp("lz4kd-generic", 0, 0);
 	if (IS_ERR(tfm)) {
@@ -4181,21 +4206,21 @@ static int zram_sddc_delta_run(struct zram *zram, unsigned int count)
 			goto free;
 		}
 		stage = "reconstruct";
-		ret = charon_sddc_record_read(record, tfm, d->read_workspace,
+		ret = charon_sddc_record_read(record, tfm, d->read[0].workspace,
 					      scratch, expected);
 		if (ret || memcmp(expected, right, PAGE_SIZE)) {
 			ret = -EIO;
 			goto free;
 		}
 		stage = "direct_decoder_check";
-		ret = charon_sddc_record_read_generic(record, d->read_workspace,
+		ret = charon_sddc_record_read_generic(record, d->read[0].workspace,
 						      scratch, expected);
 		if (ret || memcmp(expected, right, PAGE_SIZE)) {
 			ret = -EIO;
 			goto free;
 		}
 		stage = "single_page_decoder_check";
-		ret = charon_sddc_record_read_generic(record, d->read_workspace,
+		ret = charon_sddc_record_read_generic(record, d->read[0].workspace,
 						      NULL, expected);
 		if (ret)
 			goto free; /* Unsupported frames keep all native objects. */
@@ -4274,6 +4299,7 @@ static ssize_t charon_sddc_delta_stat_show(struct device *dev,
 	struct zram *zram = dev_to_zram(dev);
 	struct zram_sddc_delta_fixture *d;
 	size_t context = 0, workspace = 0, base = 0, record = 0;
+	unsigned int i;
 	u64 zsmalloc_pages = 0;
 
 	if (strcmp(zram->disk->disk_name, "zram1"))
@@ -4285,7 +4311,8 @@ static ssize_t charon_sddc_delta_stat_show(struct device *dev,
 	if (d) {
 		spin_lock(&d->state_lock);
 		context = ksize(d);
-		workspace = ksize(d->read_workspace);
+		for (i = 0; i < d->nr_lanes; i++)
+			workspace += ksize(d->read[i].workspace);
 		base = d->pool.bytes;
 		record = atomic_long_read(&d->budget.bytes);
 		spin_unlock(&d->state_lock);
