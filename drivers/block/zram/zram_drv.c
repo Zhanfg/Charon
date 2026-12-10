@@ -1511,6 +1511,12 @@ static ssize_t debug_stat_show(struct device *dev,
 #ifdef CONFIG_ZRAM_CHARON_SDDC_SHADOW
 /* Bounded per-device state. A bucket collision only drops a sample. */
 #define ZRAM_SHADOW_EPOCHS 256U
+#define ZRAM_SHADOW_OWNER_TAGS 32U
+struct zram_shadow_owner_tag {
+	u64 serial;
+	u64 generation;
+	u32 slot;
+};
 struct zram_sddc_shadow {
 	struct charon_observer observer;
 	struct page *scratch;
@@ -1518,6 +1524,8 @@ struct zram_sddc_shadow {
 	u64 epoch[ZRAM_SHADOW_EPOCHS];
 #ifdef CONFIG_ZRAM_CHARON_SWAP_OWNER
 	atomic64_t owner_observed;
+	atomic64_t owner_tagged;
+	struct zram_shadow_owner_tag owner_tags[ZRAM_SHADOW_OWNER_TAGS];
 #endif
 };
 
@@ -1778,14 +1786,15 @@ void charon_swap_owner_end(struct charon_swap_owner *scope)
 	scope->css = NULL;
 }
 
-static void zram_owner_written(struct zram *zram, struct bio *bio)
+/* Copy an accounting domain token before acquiring a slot lock. */
+static u64 zram_owner_capture(struct zram *zram, struct bio *bio)
 {
-	struct zram_sddc_shadow *s = READ_ONCE(zram->sddc_shadow);
+	u64 serial = 0;
 	unsigned long flags;
 	unsigned int i;
 
-	if (!s || bio->bi_status || !zram_owner_single_page(bio))
-		return;
+	if (!READ_ONCE(zram->sddc_shadow) || !zram_owner_single_page(bio))
+		return 0;
 
 	spin_lock_irqsave(&zram_owner_lock, flags);
 	for (i = 0; i < ZRAM_OWNER_SCOPES; i++) {
@@ -1798,10 +1807,60 @@ static void zram_owner_written(struct zram *zram, struct bio *bio)
 			continue;
 		if ((READ_ONCE(scope->css->flags) & CSS_ONLINE) &&
 		    !css_is_dying(scope->css))
-			atomic64_inc(&s->owner_observed);
+			serial = READ_ONCE(scope->css->serial_nr);
 		break;
 	}
 	spin_unlock_irqrestore(&zram_owner_lock, flags);
+	return serial;
+}
+
+/* Publish as part of the successful slot write, under that slot lock. */
+static void zram_owner_record(struct zram *zram, u32 index, u64 serial)
+{
+	struct zram_sddc_shadow *s = zram->sddc_shadow;
+	struct zram_shadow_owner_tag *tag;
+	unsigned long flags;
+	u64 gen;
+
+	if (!s || !serial)
+		return;
+	atomic64_inc(&s->owner_observed);
+	if (!zram_shadow_eligible(zram, index))
+		return;
+
+	spin_lock_irqsave(&s->epoch_lock, flags);
+	gen = s->epoch[index % ZRAM_SHADOW_EPOCHS];
+	if (gen && gen != U64_MAX) {
+		tag = &s->owner_tags[index % ZRAM_SHADOW_OWNER_TAGS];
+		*tag = (struct zram_shadow_owner_tag) {
+			.serial = serial, .generation = gen, .slot = index,
+		};
+		atomic64_inc(&s->owner_tagged);
+	}
+	spin_unlock_irqrestore(&s->epoch_lock, flags);
+}
+
+/*
+ * The token is bookkeeping, not an application identity or offline check.
+ * No CSS reference or numeric reusable cgroup ID is retained.
+ */
+static u64 __maybe_unused zram_owner_lookup(struct zram *zram, u32 index)
+{
+	struct zram_sddc_shadow *s = zram->sddc_shadow;
+	const struct zram_shadow_owner_tag *tag;
+	unsigned long flags;
+	u64 gen, serial = 0;
+
+	if (!s)
+		return 0;
+	spin_lock_irqsave(&s->epoch_lock, flags);
+	gen = s->epoch[index % ZRAM_SHADOW_EPOCHS];
+	tag = &s->owner_tags[index % ZRAM_SHADOW_OWNER_TAGS];
+	if (gen && gen != U64_MAX && tag->slot == index &&
+	    tag->generation == gen)
+		serial = tag->serial;
+	spin_unlock_irqrestore(&s->epoch_lock, flags);
+	return serial;
 }
 
 static ssize_t charon_swap_owner_stat_show(struct device *dev,
@@ -1819,8 +1878,23 @@ static ssize_t charon_swap_owner_stat_show(struct device *dev,
 }
 static DEVICE_ATTR(charon_swap_owner_stat, 0400, charon_swap_owner_stat_show,
 		   NULL);
+static ssize_t charon_swap_owner_tags_show(struct device *dev,
+					   struct device_attribute *attr, char *buf)
+{
+	struct zram *zram = dev_to_zram(dev);
+	u64 tagged = 0;
+
+	down_read(&zram->init_lock);
+	if (zram->sddc_shadow)
+		tagged = atomic64_read(&zram->sddc_shadow->owner_tagged);
+	up_read(&zram->init_lock);
+	return sysfs_emit(buf, "tagged=%llu\n", tagged);
+}
+static DEVICE_ATTR(charon_swap_owner_tags, 0400, charon_swap_owner_tags_show,
+		   NULL);
 #else
-static inline void zram_owner_written(struct zram *zram, struct bio *bio) {}
+static inline u64 zram_owner_capture(struct zram *zram, struct bio *bio) { return 0; }
+static inline void zram_owner_record(struct zram *zram, u32 index, u64 serial) {}
 #endif
 
 static DEVICE_ATTR_RO(io_stat);
@@ -2278,7 +2352,41 @@ static void zram_wb_frame_test(struct kunit *test)
 }
 #endif
 
+#ifdef CONFIG_ZRAM_CHARON_SWAP_OWNER
+static void zram_wb_owner_tag_test(struct kunit *test)
+{
+	struct zram_sddc_shadow *shadow;
+	struct zram_table_entry *table;
+	struct zram zram = { };
+	const u32 second = ZRAM_SHADOW_OWNER_TAGS;
+
+	shadow = kunit_kzalloc(test, sizeof(*shadow), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, shadow);
+	table = kunit_kzalloc(test, (second + 1) * sizeof(*table), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, table);
+	spin_lock_init(&shadow->epoch_lock);
+	zram.sddc_shadow = shadow;
+	zram.table = table;
+	zram_set_handle(&zram, 0, 1);
+	zram_set_handle(&zram, second, 2);
+	zram_shadow_invalidate(&zram, 0);
+	zram_shadow_invalidate(&zram, second);
+	zram_owner_record(&zram, 0, 0);
+	KUNIT_EXPECT_EQ(test, zram_owner_lookup(&zram, 0), 0ULL);
+	zram_owner_record(&zram, 0, 5);
+	KUNIT_EXPECT_EQ(test, zram_owner_lookup(&zram, 0), 5ULL);
+	zram_owner_record(&zram, second, 11);
+	KUNIT_EXPECT_EQ(test, zram_owner_lookup(&zram, 0), 0ULL);
+	KUNIT_EXPECT_EQ(test, zram_owner_lookup(&zram, second), 11ULL);
+	zram_shadow_invalidate(&zram, second);
+	KUNIT_EXPECT_EQ(test, zram_owner_lookup(&zram, second), 0ULL);
+}
+#endif
+
 static struct kunit_case zram_shadow_cases[] = {
+#ifdef CONFIG_ZRAM_CHARON_SWAP_OWNER
+	KUNIT_CASE(zram_wb_owner_tag_test),
+#endif
 #ifdef CONFIG_ZRAM_CHARON_WB_COMPRESSED
 	KUNIT_CASE(zram_wb_frame_test),
 	KUNIT_CASE(zram_wb_packed_layout_test),
@@ -2482,7 +2590,8 @@ static int zram_bvec_read(struct zram *zram, struct bio_vec *bvec,
 	return zram_read_page(zram, bvec->bv_page, index, bio);
 }
 
-static int zram_write_page(struct zram *zram, struct page *page, u32 index)
+static int zram_write_page(struct zram *zram, struct page *page, u32 index,
+			   u64 owner_serial)
 {
 	int ret = 0;
 	unsigned long alloced_pages;
@@ -2601,6 +2710,7 @@ out:
 		zram_set_handle(zram, index, handle);
 		zram_set_obj_size(zram, index, comp_len);
 	}
+	zram_owner_record(zram, index, owner_serial);
 	zram_shadow_written(zram, index);
 	zram_slot_unlock(zram, index);
 
@@ -2624,7 +2734,7 @@ static int zram_bvec_write_partial(struct zram *zram, struct bio_vec *bvec,
 	ret = zram_read_page(zram, page, index, bio);
 	if (!ret) {
 		memcpy_from_bvec(page_address(page) + offset, bvec);
-		ret = zram_write_page(zram, page, index);
+		ret = zram_write_page(zram, page, index, 0);
 	}
 	__free_page(page);
 	return ret;
@@ -2635,7 +2745,7 @@ static int zram_bvec_write(struct zram *zram, struct bio_vec *bvec,
 {
 	if (is_partial_io(bvec))
 		return zram_bvec_write_partial(zram, bvec, index, offset, bio);
-	return zram_write_page(zram, bvec->bv_page, index);
+	return zram_write_page(zram, bvec->bv_page, index, zram_owner_capture(zram, bio));
 }
 
 #ifdef CONFIG_ZRAM_MULTI_COMP
@@ -3107,7 +3217,6 @@ static void zram_bio_write(struct zram *zram, struct bio *bio)
 		bio_advance_iter_single(bio, &iter, bv.bv_len);
 	} while (iter.bi_size);
 
-	zram_owner_written(zram, bio);
 	bio_end_io_acct(bio, start_time);
 	bio_endio(bio);
 }
@@ -3411,6 +3520,7 @@ static struct attribute *zram_disk_attrs[] = {
 	&dev_attr_charon_sddc_shadow_stat.attr,
 #ifdef CONFIG_ZRAM_CHARON_SWAP_OWNER
 	&dev_attr_charon_swap_owner_stat.attr,
+	&dev_attr_charon_swap_owner_tags.attr,
 #endif
 #endif
 #ifdef CONFIG_ZRAM_MULTI_COMP

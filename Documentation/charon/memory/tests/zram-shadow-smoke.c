@@ -265,15 +265,23 @@ static int owner_count(unsigned long long *value)
 	       sscanf(buf, "observed=%llu %c", value, &more) != 1;
 }
 
+static int owner_tag_count(unsigned long long *value)
+{
+	char buf[80], more;
+
+	return attr_read("charon_swap_owner_tags", buf, sizeof(buf)) ||
+	       sscanf(buf, "tagged=%llu %c", value, &more) != 1;
+}
+
 static int owner_group_trial(dev_t expected, const char *name, int retire)
 {
 	struct swap_group group = {0};
-	unsigned long long before, after;
+	unsigned long long before, after, tags_before, tags_after;
 	char path[160];
 	struct stat dev;
 	int ret = -1;
 
-	if (owner_count(&before))
+	if (owner_count(&before) || owner_tag_count(&tags_before))
 		return -1;
 	snprintf(group.path, sizeof(group.path), OWNER_CGROUP "/%s", name);
 	if (mkdir(group.path, 0700))
@@ -289,7 +297,9 @@ static int owner_group_trial(dev_t expected, const char *name, int retire)
 	if (fd < 0 || fstat(fd, &dev) || !S_ISBLK(dev.st_mode) ||
 	    dev.st_rdev != expected || swap_smoke(retire ? &group : NULL))
 		goto out;
-	if (owner_count(&after) || (retire ? after != before : after <= before))
+	if (owner_count(&after) || owner_tag_count(&tags_after) ||
+	    (retire ? after != before || tags_after != tags_before :
+		      after <= before || tags_after <= tags_before))
 		goto out;
 	ret = 0;
 out:
@@ -300,10 +310,10 @@ out:
 
 static int owned_swap_smoke(dev_t expected)
 {
-	unsigned long long before;
+	unsigned long long before, tags;
 	int ret = -1;
 
-	if (owner_count(&before) || before)
+	if (owner_count(&before) || before || owner_tag_count(&tags) || tags)
 		return -1; /* Raw disk writes and root-MemCG swap must not count. */
 	if (mkdir(OWNER_CGROUP, 0700))
 		return -1;
@@ -324,6 +334,7 @@ out:
 	if (!ret) {
 		puts("CHARON_SDDC_OWNER_RETIRE_PASS");
 		puts("CHARON_SDDC_OWNER_PASS");
+		puts("CHARON_SWAP_OWNER_TAGS_PASS sampled=1 root_excluded=1 retired_excluded=1");
 	}
 	return ret;
 }
