@@ -43,6 +43,7 @@ int charon_sddc_lz4kd_read_base(struct crypto_comp *tfm,
 				u8 *raw, u8 *scratch, u8 *page);
 
 #ifdef CONFIG_ZRAM_CHARON_SDDC_DELTA_FIXTURE
+/* NULL scratch selects the one-page, sparse-only decoder. */
 int charon_sddc_lz4kd_read_base_generic(struct charon_sddc_base *base,
 					u64 expected_gen, const u8 *frame,
 					unsigned int len, u8 *raw, u8 *scratch, u8 *page);

@@ -229,13 +229,15 @@ static int read_base_with_codec(const struct sddc_codec *codec,
 	u64 gen;
 	int ret;
 
-	if (!base || !raw || !scratch || !page || !frame)
+	if (!base || !raw || !page || !frame)
 		return -EINVAL;
 	ret = load_base(codec, base, raw, &gen);
 	if (ret)
 		return ret;
 	if (gen != expected_gen)
 		return -ESTALE;
+	if (!scratch)
+		return charon_sddc_decode_sparse(frame, len, raw, page);
 	return charon_sddc_decode(raw, codec, frame, len, scratch, page);
 }
 
@@ -249,6 +251,8 @@ int charon_sddc_lz4kd_read_base(struct crypto_comp *tfm,
 
 	if (ret)
 		return ret;
+	if (!scratch)
+		return -EINVAL;
 	return read_base_with_codec(&codec, base, expected_gen, frame, len,
 				    raw, scratch, page);
 }

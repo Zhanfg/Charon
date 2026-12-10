@@ -31,6 +31,7 @@ void charon_sddc_record_put(struct charon_sddc_record *record);
 int charon_sddc_record_read(struct charon_sddc_record *record,
 			  struct crypto_comp *tfm, u8 *raw, u8 *scratch, u8 *page);
 #ifdef CONFIG_ZRAM_CHARON_SDDC_DELTA_FIXTURE
+/* NULL scratch selects the one-page, sparse-only decoder. */
 int charon_sddc_record_read_generic(struct charon_sddc_record *record,
 				    u8 *raw, u8 *scratch, u8 *page);
 #endif

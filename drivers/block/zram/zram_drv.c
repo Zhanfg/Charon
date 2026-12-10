@@ -2723,7 +2723,7 @@ static int zram_read_from_zspool(struct zram *zram, struct page *page,
 		dst = kmap_local_page(page);
 		ret = charon_sddc_record_read_generic(d->slot.record,
 						      d->read_workspace,
-						      d->read_workspace + PAGE_SIZE, dst);
+						      NULL, dst);
 		kunmap_local(dst);
 		return ret;
 	}
@@ -4093,7 +4093,7 @@ static int zram_sddc_delta_run(struct zram *zram)
 	page = alloc_page(GFP_NOIO);
 	/* LZ4KD checks its worst-case bound before it tries to encode. */
 	work = kvzalloc(7 * PAGE_SIZE, GFP_NOIO);
-	d->read_workspace = kmalloc(2 * PAGE_SIZE, GFP_NOIO);
+	d->read_workspace = kmalloc(PAGE_SIZE, GFP_NOIO);
 	if (!page || !work || !d->read_workspace)
 		goto free;
 	stage = "alloc_codec";
@@ -4158,6 +4158,14 @@ static int zram_sddc_delta_run(struct zram *zram)
 	stage = "direct_decoder_check";
 	ret = charon_sddc_record_read_generic(record, d->read_workspace, scratch, expected);
 	if (ret || memcmp(expected, right, PAGE_SIZE)) {
+		ret = -EIO;
+		goto free;
+	}
+	stage = "single_page_decoder_check";
+	ret = charon_sddc_record_read_generic(record, d->read_workspace, NULL, expected);
+	if (ret)
+		goto free; /* Unsupported frames keep their native ZRAM object. */
+	if (memcmp(expected, right, PAGE_SIZE)) {
 		ret = -EIO;
 		goto free;
 	}
