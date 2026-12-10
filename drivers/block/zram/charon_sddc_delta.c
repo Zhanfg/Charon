@@ -64,10 +64,9 @@ static unsigned int runs_encode(const u8 *x, u8 *out, unsigned int cap)
 	return used;
 }
 
-static int runs_decode(const u8 *in, unsigned int n, u8 *x)
+static int runs_apply(const u8 *in, unsigned int n, u8 *x)
 {
 	unsigned int pos = 0, end = 0;
-	memset(x, 0, SDDC_PAGE_SIZE);
 	while (pos < n) {
 		unsigned int start, size, i;
 		if (n - pos < 4)
@@ -78,10 +77,11 @@ static int runs_decode(const u8 *in, unsigned int n, u8 *x)
 		if (!size || start < end || start >= SDDC_PAGE_SIZE ||
 		    size > SDDC_PAGE_SIZE - start || size > n - pos)
 			return -EINVAL;
-		for (i = 0; i < size; i++)
-			if (!in[pos+i])
+		for (i = 0; i < size; i++) {
+			if (!in[pos + i])
 				return -EINVAL;
-		memcpy(x + start, in + pos, size);
+			x[start + i] ^= in[pos + i];
+		}
 		end = start + size;
 		pos += size;
 	}
@@ -158,11 +158,10 @@ int charon_sddc_decode(const u8 *base, const struct sddc_codec *codec,
 	case SDDC_XOR_RUNS:
 		if (!n)
 			return -EINVAL;
-		ret = runs_decode(frame + SDDC_HEADER_SIZE, n, scratch);
+		memcpy(scratch, base, SDDC_PAGE_SIZE);
+		ret = runs_apply(frame + SDDC_HEADER_SIZE, n, scratch);
 		if (ret)
 			return ret;
-		for (i = 0; i < SDDC_PAGE_SIZE; i++)
-			scratch[i] ^= base[i];
 		break;
 	case SDDC_XOR_LZ4KD:
 		if (!n || !codec || !codec->decompress)
@@ -180,5 +179,34 @@ int charon_sddc_decode(const u8 *base, const struct sddc_codec *codec,
 	if (check(scratch, SDDC_PAGE_SIZE) != get32(frame + 16))
 		return -EIO;
 	memcpy(page, scratch, SDDC_PAGE_SIZE);
+	return 0;
+}
+
+/*
+ * The caller owns a disposable decompressed base buffer. It may change
+ * on error; the destination must remain unmodified until CRC validation.
+ */
+int charon_sddc_decode_sparse(const u8 *frame, unsigned int len,
+			     u8 *base_work, u8 *page)
+{
+	unsigned int n;
+	int ret;
+
+	if (!frame || !base_work || !page || base_work == page ||
+	    len < SDDC_HEADER_SIZE || len > SDDC_MAX_FRAME ||
+	    get32(frame) != SDDC_MAGIC)
+		return -EINVAL;
+	if (get32(frame + 4) != SDDC_XOR_RUNS)
+		return -EOPNOTSUPP;
+	n = get32(frame + 8);
+	if (!n || n != len - SDDC_HEADER_SIZE ||
+	    check(base_work, SDDC_PAGE_SIZE) != get32(frame + 12))
+		return -EIO;
+	ret = runs_apply(frame + SDDC_HEADER_SIZE, n, base_work);
+	if (ret)
+		return ret;
+	if (check(base_work, SDDC_PAGE_SIZE) != get32(frame + 16))
+		return -EIO;
+	memcpy(page, base_work, SDDC_PAGE_SIZE);
 	return 0;
 }

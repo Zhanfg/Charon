@@ -31,4 +31,7 @@ int charon_sddc_encode(const u8 *base, const u8 *page,
 		       u8 *frame, unsigned int cap, unsigned int *used);
 int charon_sddc_decode(const u8 *base, const struct sddc_codec *codec,
 		       const u8 *frame, unsigned int len, u8 *scratch, u8 *page);
+/* Disposable decompressed base; output is unchanged on error. Buffers disjoint. */
+int charon_sddc_decode_sparse(const u8 *frame, unsigned int len,
+			     u8 *base_work, u8 *page);
 #endif
