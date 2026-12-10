@@ -997,7 +997,7 @@ static uint64_t pack_percentile(const uint64_t *samples, unsigned int pct)
 }
 
 /* Same two compressible pages, same encrypted RAM path; ABBA blocks of four. */
-static int packed_pair_comparison(dev_t expected)
+static int packed_pair_comparison(dev_t expected, int aligned)
 {
 	unsigned char want[2][PAGE_BYTES] __attribute__((aligned(PAGE_BYTES)));
 	unsigned char got[2][PAGE_BYTES] __attribute__((aligned(PAGE_BYTES)));
@@ -1012,6 +1012,7 @@ static int packed_pair_comparison(dev_t expected)
 		unsigned int packed = (i % 4 == 1 || i % 4 == 2);
 		unsigned int sample = seen[packed]++;
 		const unsigned long long entries = packed ? 1 : 2;
+		const unsigned long long back_reads = aligned && packed ? 1 : 2;
 		uint64_t start, stop;
 		int closed;
 
@@ -1040,19 +1041,24 @@ static int packed_pair_comparison(dev_t expected)
 		if (fd < 0 || fstat(fd, &st) || !S_ISBLK(st.st_mode) || st.st_rdev != expected ||
 		    packed_now_ns(&start))
 			return -1;
-		for (unsigned int slot = 0; slot < 2; ++slot)
-			if (pread(fd, got[slot], PAGE_BYTES, (slot + 1) * PAGE_BYTES) != PAGE_BYTES)
+		if (aligned) {
+			if (pread(fd, got, sizeof(got), PAGE_BYTES) != sizeof(got))
 				return -1;
+		} else {
+			for (unsigned int slot = 0; slot < 2; ++slot)
+				if (pread(fd, got[slot], PAGE_BYTES, (slot + 1) * PAGE_BYTES) != PAGE_BYTES)
+					return -1;
+		}
 		if (packed_now_ns(&stop) || stop <= start || memcmp(got, want, sizeof(want)) ||
 		    bd_numbers(&blocks, &reads, &writes) || blocks != entries ||
-		    reads != base_reads + 2 || writes != base_writes + entries)
+		    reads != base_reads + back_reads || writes != base_writes + entries)
 			return -1;
 		readback[packed][sample] = stop - start;
 		{
 			uint64_t range[2] = { PAGE_BYTES, 2 * PAGE_BYTES };
 
 			if (ioctl(fd, BLKDISCARD, range) || bd_numbers(&blocks, &reads, &writes) ||
-			    blocks || reads != base_reads + 2 || writes != base_writes + entries)
+			    blocks || reads != base_reads + back_reads || writes != base_writes + entries)
 				return -1;
 		}
 	}
@@ -1061,10 +1067,11 @@ static int packed_pair_comparison(dev_t expected)
 			return -1;
 		qsort(program[p], seen[p], sizeof(uint64_t), cmp_ns);
 		qsort(readback[p], seen[p], sizeof(uint64_t), cmp_ns);
-		printf("CHARON_PACKED_COMPARE_PASS mode=%s pairs=%u writes_per_pair=%u reads_per_pair=2 "
+		printf("%s mode=%s pairs=%u writes_per_pair=%u reads_per_pair=%u "
 		       "write_p50_ns=%" PRIu64 " write_p95_ns=%" PRIu64 " write_p99_ns=%" PRIu64 " "
 		       "read_p50_ns=%" PRIu64 " read_p95_ns=%" PRIu64 " read_p99_ns=%" PRIu64 "\n",
-		       p ? "packed" : "single", seen[p], p ? 1 : 2,
+		       aligned ? "CHARON_PACKED_ALIGNED_COMPARE_PASS" : "CHARON_PACKED_COMPARE_PASS",
+		       p ? "packed" : "single", seen[p], p ? 1 : 2, aligned && p ? 1 : 2,
 		       pack_percentile(program[p], 50), pack_percentile(program[p], 95),
 		       pack_percentile(program[p], 99), pack_percentile(readback[p], 50),
 		       pack_percentile(readback[p], 95), pack_percentile(readback[p], 99));
@@ -1469,7 +1476,10 @@ static int encrypted_writeback_smoke(dev_t expected)
 	    reads != 7 + PACK_PEER_READS || writes != 4)
 		goto done;
 	stage = "packed-matched-comparison";
-	if (packed_pair_comparison(expected))
+	if (packed_pair_comparison(expected, 0))
+		goto done;
+	stage = "packed-aligned-comparison";
+	if (packed_pair_comparison(expected, 1))
 		goto done;
 	stage = "packed-aligned-batch-read";
 	if (packed_aligned_batch_read(expected))
