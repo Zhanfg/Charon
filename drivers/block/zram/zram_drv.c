@@ -4245,7 +4245,8 @@ static ssize_t charon_sddc_delta_fixture_store(struct device *dev,
 	if (!charon_alias_enabled || strcmp(disk->disk_name, "zram1"))
 		return -EOPNOTSUPP;
 	if (kstrtouint(buf, 10, &count) ||
-	    (count != 1 && count != 8 && count != ZRAM_DELTA_MAX))
+	    (count != 1 && count != 8 && count != 16 &&
+	     count != 24 && count != ZRAM_DELTA_MAX))
 		return -EINVAL;
 	mutex_lock(&disk->open_mutex);
 	if (disk_openers(disk) || zram->claim) {
