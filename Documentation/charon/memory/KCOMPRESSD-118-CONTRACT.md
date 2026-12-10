@@ -12,3 +12,27 @@ Scope: source audit only. Source tree `f4797523b3eb0144e7256c910af65ac2394b7a51`
 | The donor inserts its queue into `pglist_data` and assigns worker reclaim flags manually. | Do neither in the 6.6 series. Keep capacity and workers separate from vendor-visible structures. Start with a single disposable scratch ZRAM swapon and a bounded worker pool; refine CPU placement only once progress under hotplug and reserve pressure is measured. |
 
 Minimum same-input controls before exposing the opt-in: exact anonymous page data, populated-queue swapoff and swapon replay, a full queue choosing the synchronous branch without double counting, live error/redirty accounting, per-worker forward progress during CPU hotplug, and proof that normal zswap/owner-enabled paths are not altered. The existing packed-writeback QEMU fixture is not proof of these swap-write conditions.
+
+## First 6.6 research implementation
+
+`CONFIG_CHARON_KCOMPRESSD_FIXTURE` defaults off. Even when built, it requires
+`charon.kcompressd_fixture=1` at boot; use a disposable ARM64 guest only. It is
+incompatible with `CONFIG_ZRAM_CHARON_SWAP_OWNER` and admits only single 4 KiB
+pages written to whole `zram0` by the existing synchronous swap-device path
+under background writeback. It preserves the original path for a full pool,
+synchronous writeback, zswap, filesystem swap and other block devices.
+
+Eight statically allocated jobs cover both pending and executing operations.
+Each slot belongs to one of two unbound ordered reclaim-capable workqueues;
+workers are not pinned, freezable, or assigned fake reclaim flags. In the
+caller, the original op flags and blkcg association are copied to a persistent
+BIO. The folio and swap-device pins survive until normal completion and BIO
+cleanup. No `wbc` or caller identity is borrowed. The completed job releases its
+slot last. A retired swap device stops new admissions once SWP_WRITEOK clears;
+its last live reference still follows the original swap-device lifetime rules.
+
+This is implementation, not runtime qualification. A dedicated guest must
+prove both lanes actually execute, pool-full submissions use the fallback
+without double counting, concurrent swapoff and reswapon, error/redirty
+behavior and CPU hotplug; the earlier packed read tests are not evidence for
+this queue. No default compressor, userspace, or on-device behavior is changed.
