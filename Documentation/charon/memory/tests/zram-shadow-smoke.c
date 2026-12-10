@@ -871,6 +871,51 @@ static void pack_overflow_page(unsigned char *page, unsigned int slot)
 	}
 }
 
+/*
+ * Use the real block-layer failure hook for one bio submitted by this task
+ * to the freshly created scratch mapper. No underlying RAM node is armed.
+ */
+static int packed_bio_fault(dev_t mapper)
+{
+#define FAIL_DISK "/sys/kernel/debug/fail_make_request/"
+	char dev_fault[128], remaining[16];
+	int err, rejected, rc = -1;
+
+	if (!isolated_guest() ||
+	    snprintf(dev_fault, sizeof(dev_fault), "/sys/dev/block/%u:%u/make-it-fail",
+		     major(mapper), minor(mapper)) >= (int)sizeof(dev_fault) ||
+	    mount("none", "/sys/kernel/debug", "debugfs", MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL))
+		return -1;
+	if (write_text(FAIL_DISK "probability", "0") ||
+	    write_text(FAIL_DISK "verbose", "0") ||
+	    write_text(FAIL_DISK "task-filter", "Y") ||
+	    write_text(FAIL_DISK "interval", "1") ||
+	    write_text(FAIL_DISK "space", "0") ||
+	    write_text(FAIL_DISK "times", "1") ||
+	    write_text("/proc/self/make-it-fail", "1") ||
+	    write_text(dev_fault, "1") ||
+	    write_text(FAIL_DISK "probability", "100"))
+		goto out;
+
+	rejected = attr_write("charon_pack_fixture", "1");
+	err = errno;
+	if (rejected == -1 && err == EIO &&
+	    !read_text(FAIL_DISK "times", remaining, sizeof(remaining)) &&
+	    !strcmp(remaining, "0\n"))
+		rc = 0;
+out:
+	if (write_text(FAIL_DISK "probability", "0"))
+		rc = -1;
+	if (write_text(dev_fault, "0"))
+		rc = -1;
+	if (write_text("/proc/self/make-it-fail", "0"))
+		rc = -1;
+	if (umount("/sys/kernel/debug"))
+		rc = -1;
+	return rc;
+#undef FAIL_DISK
+}
+
 static int encrypted_writeback_smoke(dev_t expected)
 {
 	static unsigned char wanted[PAGE_BYTES] __attribute__((aligned(PAGE_BYTES)));
@@ -1081,6 +1126,27 @@ static int encrypted_writeback_smoke(dev_t expected)
 		if (closed)
 			goto done;
 	}
+	stage = "packed-real-bio-error";
+	if (packed_bio_fault((dev_t)m.io.dev) ||
+	    bd_numbers(&blocks, &reads, &writes) || blocks || reads != 4 || writes != 3)
+		goto done;
+	fd = open(node, O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_DIRECT);
+	if (fd < 0 || fstat(fd, &st) || !S_ISBLK(st.st_mode) || st.st_rdev != expected)
+		goto done;
+	stage = "packed-real-bio-error-preserved";
+	for (unsigned int slot = 1; slot <= 2; ++slot) {
+		recompress_page(wanted, 4 * slot - 2);
+		if (pread(fd, actual, PAGE_BYTES, slot * PAGE_BYTES) != PAGE_BYTES ||
+		    memcmp(actual, wanted, PAGE_BYTES))
+			goto done;
+	}
+	{
+		int closed = close(fd);
+
+		fd = -1;
+		if (closed)
+			goto done;
+	}
 	stage = "packed-write";
 	if (attr_write("charon_pack_fixture", "1") ||
 	    bd_numbers(&blocks, &reads, &writes) || blocks != 1 || reads != 4 || writes != 4)
@@ -1153,6 +1219,7 @@ done:
 	puts("CHARON_SECOND_CODEC_WRITEBACK_PASS priority=1 reads=4 writes=3");
 	puts("CHARON_PACKED_WRITEBACK_PASS slots=2 physical_writes=1 exact_readback=1 final_release=1");
 	puts("CHARON_PACKED_OVERFLOW_PASS resident_slots=2 extra_writes=0 exact_readback=1");
+	puts("CHARON_PACKED_BIO_ERROR_PASS consumed=1 reserved_blocks=0 exact_readback=1 retry=1");
 	return 0;
 }
 
