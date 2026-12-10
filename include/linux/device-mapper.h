@@ -491,6 +491,9 @@ int dm_create(int minor, struct mapped_device **md);
 struct mapped_device *dm_get_md(dev_t dev);
 #ifdef CONFIG_ZRAM_CHARON_WB_COMPRESSED
 bool dm_charon_single_crypt(dev_t dev);
+#ifdef CONFIG_ZRAM_CHARON_WB_PACK_FIXTURE
+bool dm_charon_ram_crypt(dev_t dev);
+#endif
 #endif
 void dm_get(struct mapped_device *md);
 int dm_hold(struct mapped_device *md);

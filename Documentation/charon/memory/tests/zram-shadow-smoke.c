@@ -903,6 +903,7 @@ static int encrypted_writeback_smoke(dev_t expected)
 		goto done;
 	owned_dev = 1; /* reset detaches backing even when disksize setup fails */
 	if (attr_write("charon_wb_compressed", "1") ||
+	    attr_write("charon_sddc_shadow", "1") ||
 	    attr_write("recomp_algorithm", "algo=zstd-page priority=1") ||
 	    attr_write("disksize", "16777216"))
 		goto done;
@@ -1017,6 +1018,64 @@ static int encrypted_writeback_smoke(dev_t expected)
 	    pread(fd, actual, PAGE_BYTES, 3 * PAGE_BYTES) != PAGE_BYTES ||
 	    memcmp(actual, wanted, PAGE_BYTES))
 		goto done;
+
+	stage = "packed-fill";
+	{
+		uint64_t range[2] = { 0, 16777216 };
+
+		if (ioctl(fd, BLKDISCARD, range))
+			goto done;
+	}
+	for (unsigned int slot = 1; slot <= 2; ++slot) {
+		recompress_page(wanted, 4 * slot - 2);
+		if (pwrite(fd, wanted, PAGE_BYTES, slot * PAGE_BYTES) != PAGE_BYTES)
+			goto done;
+	}
+	stage = "packed-open-refusal";
+	if (!attr_write("charon_pack_fixture", "1") || errno != EBUSY ||
+	    bd_numbers(&blocks, &reads, &writes) || blocks || reads != 4 || writes != 3)
+		goto done;
+	{
+		int closed = close(fd);
+
+		fd = -1;
+		if (closed)
+			goto done;
+	}
+	stage = "packed-write";
+	if (attr_write("charon_pack_fixture", "1") ||
+	    bd_numbers(&blocks, &reads, &writes) || blocks != 1 || reads != 4 || writes != 4)
+		goto done;
+	stage = "packed-encryption";
+	if (pread(mapped, wanted, PAGE_BYTES, PAGE_BYTES) != PAGE_BYTES ||
+	    memcmp(wanted, "ZWP1\2\0\0\0", 8) ||
+	    pread(raw, actual, PAGE_BYTES, PAGE_BYTES) != PAGE_BYTES ||
+	    !memcmp(actual, wanted, PAGE_BYTES) || !memcmp(actual, zero, PAGE_BYTES))
+		goto done;
+	fd = open(node, O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_DIRECT);
+	if (fd < 0 || fstat(fd, &st) || !S_ISBLK(st.st_mode) || st.st_rdev != expected)
+		goto done;
+	stage = "packed-exact-native-reads";
+	for (unsigned int slot = 1; slot <= 2; ++slot) {
+		recompress_page(wanted, 4 * slot - 2);
+		if (pread(fd, actual, PAGE_BYTES, slot * PAGE_BYTES) != PAGE_BYTES ||
+		    memcmp(actual, wanted, PAGE_BYTES))
+			goto done;
+	}
+	stage = "packed-partial-release";
+	recompress_page(wanted, 17);
+	if (pwrite(fd, wanted, PAGE_BYTES, PAGE_BYTES) != PAGE_BYTES ||
+	    bd_numbers(&blocks, &reads, &writes) || blocks != 1 || reads != 6 || writes != 4)
+		goto done;
+	recompress_page(wanted, 6);
+	if (pread(fd, actual, PAGE_BYTES, 2 * PAGE_BYTES) != PAGE_BYTES ||
+	    memcmp(actual, wanted, PAGE_BYTES))
+		goto done;
+	stage = "packed-final-release";
+	recompress_page(wanted, 18);
+	if (pwrite(fd, wanted, PAGE_BYTES, 2 * PAGE_BYTES) != PAGE_BYTES ||
+	    bd_numbers(&blocks, &reads, &writes) || blocks || reads != 7 || writes != 4)
+		goto done;
 	rc = 0;
 done:
 	saved_errno = errno;
@@ -1053,6 +1112,7 @@ done:
 	puts("CHARON_COMPRESSED_WRITEBACK_PASS frame=ZWC1");
 	puts("CHARON_MIXED_WRITEBACK_PASS framed=1 raw=1 reads=3 writes=2");
 	puts("CHARON_SECOND_CODEC_WRITEBACK_PASS priority=1 reads=4 writes=3");
+	puts("CHARON_PACKED_WRITEBACK_PASS slots=2 physical_writes=1 exact_readback=1 final_release=1");
 	return 0;
 }
 

@@ -123,6 +123,14 @@ config ZRAM_CHARON_WB_COMPRESSED
 	  Use an explicitly enabled, transient framed representation for suitable
 	  pages on a single-target dm-crypt backing device. Debug research only.
 
+config ZRAM_CHARON_WB_PACK_FIXTURE
+	bool "Charon encrypted RAM-only two-slot CI fixture"
+	depends on ZRAM_CHARON_WB_COMPRESSED && ZRAM_CHARON_SDDC_KUNIT_TEST && ZRAM_CHARON_SDDC_SHADOW && BLK_DEV_RAM=y
+	default n
+	help
+	  Closed-device two-record transaction on a disposable RAM-backed
+	  dm-crypt mapping. Isolated test images only; never normal Swap.
+
 config ZRAM_CHARON_SDDC_KUNIT_TEST
 	bool "Charon SDDC base pool KUnit tests"
 	depends on ZRAM_CHARON_SDDC_EXPERIMENTAL && ZRAM=y && KUNIT=y

@@ -17,6 +17,7 @@
 #include <linux/sched/mm.h>
 #include <linux/sched/signal.h>
 #include <linux/blkpg.h>
+#include <linux/major.h>
 #include <linux/bio.h>
 #include <linux/mempool.h>
 #include <linux/dax.h>
@@ -2464,6 +2465,42 @@ bool dm_charon_single_crypt(dev_t dev)
 	dm_put_live_table(md, idx);
 	dm_put(md);
 	return crypt;
+}
+#endif
+
+#ifdef CONFIG_ZRAM_CHARON_WB_PACK_FIXTURE
+static int dm_charon_ram_target(struct dm_target *ti, struct dm_dev *dev,
+			       sector_t start, sector_t len, void *data)
+{
+	unsigned int *seen = data;
+
+	if (++*seen != 1 || start || len != ti->len ||
+	    bdev_is_partition(dev->bdev) || MAJOR(dev->bdev->bd_dev) != RAMDISK_MAJOR)
+		return -EINVAL;
+	return 0;
+}
+
+bool dm_charon_ram_crypt(dev_t dev)
+{
+	struct mapped_device *md = dm_get_md(dev);
+	struct dm_table *table;
+	struct dm_target *ti;
+	unsigned int seen = 0;
+	bool ok = false;
+	int idx;
+
+	if (!md)
+		return false;
+	table = dm_get_live_table(md, &idx);
+	if (table && table->num_targets == 1) {
+		ti = dm_table_get_target(table, 0);
+		if (!strcmp(ti->type->name, "crypt") && ti->type->iterate_devices &&
+		    !ti->type->iterate_devices(ti, dm_charon_ram_target, &seen))
+			ok = seen == 1;
+	}
+	dm_put_live_table(md, idx);
+	dm_put(md);
+	return ok;
 }
 #endif
 

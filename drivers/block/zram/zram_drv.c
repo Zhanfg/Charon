@@ -2216,6 +2216,144 @@ out:
 	return ret;
 }
 
+#ifdef CONFIG_ZRAM_CHARON_WB_PACK_FIXTURE
+/* Closed scratch device, fixed slots 1 and 2, no live Swap or physical backing. */
+static int zram_wb_run_pack_fixture(struct zram *zram)
+{
+	struct zram_wb_pack_slot slots[2] = { { .index = 1 }, { .index = 2 } };
+	struct charon_pack_item items[ARRAY_SIZE(slots)];
+	struct zram_wb_pack_reservation res = { };
+	u8 *scratch, *encoded;
+	struct page *page;
+	struct bio bio;
+	struct bio_vec vec;
+	unsigned long entry;
+	unsigned int i;
+	int ret;
+
+	if (!zram->disk->first_minor || !zram->wb_compressed || !zram->bdev ||
+	    !zram->sddc_shadow || PAGE_SIZE != CHARON_PACK_BLOCK || zram->disksize < 3 * PAGE_SIZE ||
+	    atomic64_read(&zram->stats.pages_stored) != ARRAY_SIZE(slots) ||
+	    atomic64_read(&zram->stats.bd_count) ||
+	    !dm_charon_ram_crypt(zram->bdev->bd_dev))
+		return -EOPNOTSUPP;
+	if (zram->wb_limit_enable)
+		return -EBUSY; /* This test does not enable or alter writeback quotas. */
+	scratch = kmalloc(ARRAY_SIZE(slots) * PAGE_SIZE, GFP_NOIO);
+	page = alloc_page(GFP_NOIO);
+	if (!scratch || !page) {
+		ret = -ENOMEM;
+		goto out;
+	}
+	for (i = 0; i < ARRAY_SIZE(slots); i++) {
+		struct zram_wb_pack_slot *slot = &slots[i];
+		u32 idx = slot->index;
+		u8 *data = scratch + i * PAGE_SIZE;
+		void *src;
+
+		zram_slot_lock(zram, idx);
+		if (!zram_shadow_eligible(zram, idx)) {
+			zram_slot_unlock(zram, idx);
+			ret = -EAGAIN;
+			goto out;
+		}
+		slot->generation = zram_shadow_epoch(zram->sddc_shadow, idx, false);
+		slot->handle = zram_get_handle(zram, idx);
+		slot->size = zram_get_obj_size(zram, idx);
+		slot->priority = zram_get_priority(zram, idx);
+		if (!slot->generation || slot->generation == U64_MAX ||
+		    !charon_wb_frame_fits(PAGE_SIZE, slot->size)) {
+			zram_slot_unlock(zram, idx);
+			ret = -EAGAIN;
+			goto out;
+		}
+		src = zs_map_object(zram->mem_pool, slot->handle, ZS_MM_RO);
+		memcpy(data, src, slot->size);
+		zs_unmap_object(zram->mem_pool, slot->handle);
+		zram_slot_unlock(zram, idx);
+		items[i] = (struct charon_pack_item) {
+			.data = data, .index = idx, .size = slot->size,
+			.priority = slot->priority,
+		};
+	}
+	encoded = kmap_local_page(page);
+	ret = charon_pack_encode(encoded, PAGE_SIZE, items, ARRAY_SIZE(items),
+				 ZRAM_MAX_COMPS);
+	kunmap_local(encoded);
+	if (ret)
+		goto out;
+	ret = zram_wb_pack_reserve(zram, &res, ARRAY_SIZE(slots));
+	if (ret)
+		goto out;
+	bio_init(&bio, zram->bdev, &vec, 1, REQ_OP_WRITE | REQ_SYNC);
+	bio.bi_iter.bi_sector = res.entry * (PAGE_SIZE >> 9);
+	__bio_add_page(&bio, page, PAGE_SIZE, 0);
+	ret = submit_bio_wait(&bio);
+	bio_uninit(&bio);
+	if (ret) {
+		ret = zram_wb_pack_finish(zram, &res, ret, false, &entry);
+		goto out;
+	}
+	atomic64_inc(&zram->stats.bd_writes);
+	if (zram_wb_pack_lock_match(zram, slots, ARRAY_SIZE(slots))) {
+		ret = zram_wb_pack_finish(zram, &res, 0, false, &entry);
+		goto out;
+	}
+	ret = zram_wb_pack_finish(zram, &res, 0, true, &entry);
+	if (!ret) {
+		for (i = 0; i < ARRAY_SIZE(slots); i++) {
+			u32 idx = slots[i].index;
+
+			zram_free_page(zram, idx);
+			zram_set_flag(zram, idx, ZRAM_WB);
+			zram_set_flag(zram, idx, ZRAM_WB_PACKED);
+			zram_set_element(zram, idx, entry);
+			zram_set_obj_size(zram, idx, slots[i].size);
+			zram_set_priority(zram, idx, slots[i].priority);
+			atomic64_inc(&zram->stats.pages_stored);
+		}
+	}
+	zram_wb_pack_unlock(zram, slots, ARRAY_SIZE(slots));
+out:
+	if (page)
+		__free_page(page);
+	kfree_sensitive(scratch);
+	return ret;
+}
+
+static ssize_t charon_pack_fixture_store(struct device *dev,
+					 struct device_attribute *attr,
+					 const char *buf, size_t len)
+{
+	struct zram *zram = dev_to_zram(dev);
+	struct gendisk *disk = zram->disk;
+	int ret;
+
+	if (!sysfs_streq(buf, "1"))
+		return -EINVAL;
+	mutex_lock(&disk->open_mutex);
+	if (disk_openers(disk) || zram->claim) {
+		mutex_unlock(&disk->open_mutex);
+		return -EBUSY;
+	}
+	zram->claim = true;
+	mutex_unlock(&disk->open_mutex);
+
+	ret = sync_blockdev(disk->part0);
+	if (!ret) {
+		down_write(&zram->init_lock);
+		ret = zram_wb_run_pack_fixture(zram);
+		up_write(&zram->init_lock);
+	}
+
+	mutex_lock(&disk->open_mutex);
+	zram->claim = false;
+	mutex_unlock(&disk->open_mutex);
+	return ret ? ret : len;
+}
+static DEVICE_ATTR_WO(charon_pack_fixture);
+#endif
+
 static void zram_wb_packed_revalidate_test(struct kunit *test)
 {
 	struct zram_wb_pack_slot slots[] = {
@@ -3546,6 +3684,9 @@ static struct attribute *zram_disk_attrs[] = {
 	&dev_attr_backing_dev.attr,
 #ifdef CONFIG_ZRAM_CHARON_WB_COMPRESSED
 	&dev_attr_charon_wb_compressed.attr,
+#endif
+#ifdef CONFIG_ZRAM_CHARON_WB_PACK_FIXTURE
+	&dev_attr_charon_pack_fixture.attr,
 #endif
 	&dev_attr_writeback.attr,
 	&dev_attr_writeback_limit.attr,
