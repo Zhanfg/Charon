@@ -43,6 +43,13 @@ int charon_sddc_lz4kd_read_base(struct crypto_comp *tfm,
 				u8 *raw, u8 *scratch, u8 *page);
 
 #ifdef CONFIG_ZRAM_CHARON_SDDC_DELTA_FIXTURE
+/* trial is disjoint temporary workspace of at least 2 * PAGE_SIZE bytes. */
+int charon_sddc_lz4kd_try_fixture(struct crypto_comp *tfm, const u8 *base,
+				  const u8 *page, u8 *scratch, u8 *frame,
+				  u8 *trial, unsigned int cap,
+				  unsigned int independent_len,
+				  unsigned int extra_metadata,
+				  unsigned int min_gain, unsigned int *used);
 /* NULL scratch selects the one-page, sparse-only decoder. */
 int charon_sddc_lz4kd_read_base_generic(struct charon_sddc_base *base,
 					u64 expected_gen, const u8 *frame,

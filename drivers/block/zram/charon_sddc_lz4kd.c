@@ -50,15 +50,11 @@ static int init_codec(struct sddc_codec *codec, struct crypto_comp *tfm)
  * an explicit minimum gain. This is a byte-budget check, not yet a physical
  * zsmalloc class calculation. base residency and domain remain caller-owned.
  */
-int charon_sddc_lz4kd_try(struct crypto_comp *tfm, const u8 *base,
-			  const u8 *page, u8 *scratch, u8 *frame,
-			  unsigned int cap, unsigned int independent_len,
-			  unsigned int extra_metadata, unsigned int min_gain,
-			  unsigned int *used)
+static int frame_budget(unsigned int *cap, unsigned int independent_len,
+			unsigned int extra_metadata, unsigned int min_gain,
+			unsigned int *used)
 {
-	struct sddc_codec codec;
 	unsigned int budget;
-	int ret;
 
 	if (!used)
 		return -EINVAL;
@@ -68,15 +64,80 @@ int charon_sddc_lz4kd_try(struct crypto_comp *tfm, const u8 *base,
 	    min_gain >= independent_len - extra_metadata)
 		return -ENOSPC;
 	budget = independent_len - extra_metadata - min_gain;
-	if (cap > budget)
-		cap = budget;
-	if (cap < SDDC_HEADER_SIZE)
-		return -ENOSPC;
+	if (*cap > budget)
+		*cap = budget;
+	return *cap < SDDC_HEADER_SIZE ? -ENOSPC : 0;
+}
+
+int charon_sddc_lz4kd_try(struct crypto_comp *tfm, const u8 *base,
+			  const u8 *page, u8 *scratch, u8 *frame,
+			  unsigned int cap, unsigned int independent_len,
+			  unsigned int extra_metadata, unsigned int min_gain,
+			  unsigned int *used)
+{
+	struct sddc_codec codec;
+	int ret;
+
+	ret = frame_budget(&cap, independent_len, extra_metadata, min_gain, used);
+	if (ret)
+		return ret;
 	ret = init_codec(&codec, tfm);
 	if (ret)
 		return ret;
 	return charon_sddc_encode(base, page, &codec, scratch, frame, cap, used);
 }
+
+#ifdef CONFIG_ZRAM_CHARON_SDDC_DELTA_FIXTURE
+struct sddc_fixture_encode {
+	struct crypto_comp *tfm;
+	u8 *trial;
+};
+
+static int fixture_compress_page(void *arg, const u8 *src, u8 *dst,
+				 unsigned int *len)
+{
+	struct sddc_fixture_encode *ctx = arg;
+	unsigned int encoded = 2 * SDDC_PAGE_SIZE;
+	int ret;
+
+	/*
+	 * The vendor codec needs its worst-case output room even for a small
+	 * result. This is temporary capacity, never the admitted frame budget.
+	 */
+	ret = crypto_comp_compress(ctx->tfm, src, SDDC_PAGE_SIZE,
+				   ctx->trial, &encoded);
+	if (ret)
+		return ret;
+	if (!encoded || encoded > *len)
+		return -ENOSPC;
+	memcpy(dst, ctx->trial, encoded);
+	*len = encoded;
+	return 0;
+}
+
+int charon_sddc_lz4kd_try_fixture(struct crypto_comp *tfm, const u8 *base,
+				  const u8 *page, u8 *scratch, u8 *frame,
+				  u8 *trial, unsigned int cap,
+				  unsigned int independent_len,
+				  unsigned int extra_metadata,
+				  unsigned int min_gain, unsigned int *used)
+{
+	struct sddc_fixture_encode ctx = { .tfm = tfm, .trial = trial };
+	struct sddc_codec codec;
+	int ret;
+
+	ret = frame_budget(&cap, independent_len, extra_metadata, min_gain, used);
+	if (ret)
+		return ret;
+	ret = init_codec(&codec, tfm);
+	if (ret || !trial)
+		return ret ? ret : -EINVAL;
+	codec.ctx = &ctx;
+	codec.compress = fixture_compress_page;
+	codec.decompress = NULL;
+	return charon_sddc_encode(base, page, &codec, scratch, frame, cap, used);
+}
+#endif
 
 int charon_sddc_lz4kd_restore(struct crypto_comp *tfm, const u8 *base,
 			      const u8 *frame, unsigned int len,

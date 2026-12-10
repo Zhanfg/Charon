@@ -4186,9 +4186,11 @@ static int zram_sddc_delta_run(struct zram *zram, unsigned int count)
 			goto free;
 		}
 		stage = "encode";
-		ret = charon_sddc_lz4kd_try(tfm, left, right, scratch, frame,
-					   PAGE_SIZE, snap[i + 1].size,
-					   128, 32, &used[i]);
+		/* Base admission copied its bytes into the immutable pool. */
+		ret = charon_sddc_lz4kd_try_fixture(tfm, left, right, scratch,
+						   frame, payload, PAGE_SIZE,
+						   snap[i + 1].size, 128, 32,
+						   &used[i]);
 		if (ret)
 			goto free;
 		slot->domain = ZRAM_DELTA_DOMAIN;
