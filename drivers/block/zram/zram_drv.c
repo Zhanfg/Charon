@@ -117,20 +117,26 @@ static void zram_slot_unlock(struct zram *zram, u32 index)
 }
 
 #ifdef CONFIG_ZRAM_CHARON_SDDC_DELTA_FIXTURE
-#define ZRAM_DELTA_SLOT 2U
+#define ZRAM_DELTA_FIRST 2U
+#define ZRAM_DELTA_MAX 32U
 #define ZRAM_DELTA_DOMAIN 1U
 struct zram_sddc_delta_fixture {
 	struct charon_sddc_pool pool;
 	struct charon_sddc_budget budget;
-	struct charon_sddc_slot slot;
+	struct charon_sddc_slot slots[ZRAM_DELTA_MAX];
+	spinlock_t state_lock;
+	unsigned int count;
 	u8 *read_workspace;
 };
 
 static void zram_sddc_delta_destroy(struct zram_sddc_delta_fixture *d)
 {
+	unsigned int i;
+
 	if (!d)
 		return;
-	charon_sddc_record_put(d->slot.record);
+	for (i = 0; i < d->count; i++)
+		charon_sddc_record_put(d->slots[i].record);
 	WARN_ON_ONCE(charon_sddc_pool_close(&d->pool));
 	kfree_sensitive(d->read_workspace);
 	kfree(d);
@@ -150,8 +156,13 @@ static bool zram_sddc_is_alias(struct zram *zram, u32 index)
 static bool zram_sddc_is_delta(struct zram *zram, u32 index)
 {
 #ifdef CONFIG_ZRAM_CHARON_SDDC_DELTA_FIXTURE
-	return index == ZRAM_DELTA_SLOT && zram->sddc_delta &&
-	       zram->sddc_delta->slot.record;
+	struct zram_sddc_delta_fixture *d;
+
+	if (index < ZRAM_DELTA_FIRST || index - ZRAM_DELTA_FIRST >= ZRAM_DELTA_MAX)
+		return false;
+	d = smp_load_acquire(&zram->sddc_delta);
+	return d && index - ZRAM_DELTA_FIRST < d->count &&
+	       d->slots[index - ZRAM_DELTA_FIRST].record;
 #else
 	return false;
 #endif
@@ -2093,13 +2104,16 @@ static void zram_free_page(struct zram *zram, size_t index)
 
 #ifdef CONFIG_ZRAM_CHARON_SDDC_DELTA_FIXTURE
 	if (zram_sddc_is_delta(zram, index)) {
+		struct zram_sddc_delta_fixture *d = zram->sddc_delta;
 		struct charon_sddc_record *record;
 
-		charon_sddc_slot_invalidate(&zram->sddc_delta->slot,
+		spin_lock(&d->state_lock);
+		charon_sddc_slot_invalidate(&d->slots[index - ZRAM_DELTA_FIRST],
 					   ZRAM_DELTA_DOMAIN, &record);
 		charon_sddc_record_put(record);
-		/* The scratch cache has at most one base and no outside pins. */
-		charon_sddc_pool_trim(&zram->sddc_delta->pool);
+		/* The immutable shared base is kept until its last record drops. */
+		charon_sddc_pool_trim(&d->pool);
+		spin_unlock(&d->state_lock);
 		goto out;
 	}
 #endif
@@ -2719,12 +2733,14 @@ static int zram_read_from_zspool(struct zram *zram, struct page *page,
 	if (zram_sddc_is_delta(zram, index)) {
 		struct zram_sddc_delta_fixture *d = zram->sddc_delta;
 
-		/* The target slot lock serializes its preallocated scratch. */
+		/* Slot lock first; there is one scratch page per fixture. */
+		spin_lock(&d->state_lock);
 		dst = kmap_local_page(page);
-		ret = charon_sddc_record_read_generic(d->slot.record,
-						      d->read_workspace,
-						      NULL, dst);
+		ret = charon_sddc_record_read_generic(
+			d->slots[index - ZRAM_DELTA_FIRST].record,
+			d->read_workspace, NULL, dst);
 		kunmap_local(dst);
+		spin_unlock(&d->state_lock);
 		return ret;
 	}
 #endif
@@ -4030,55 +4046,61 @@ static bool zram_delta_match(struct zram *zram, unsigned int index,
 	       zram_get_obj_size(zram, index) == snap->size;
 }
 
+/* All records are prepared privately before any native slot is replaced. */
 static int zram_delta_publish(struct zram *zram,
 			      struct zram_sddc_delta_fixture *d,
-			      struct charon_sddc_record *record,
-			      const struct zram_delta_snapshot *snapshot,
-			      unsigned int used)
+			      const struct zram_delta_snapshot *snap,
+			      const unsigned int *used)
 {
-	struct charon_sddc_record *old;
-	int ret = -ESTALE;
+	unsigned int locked = 0, i, index;
+	int ret = -EAGAIN;
 
-	zram_slot_lock(zram, 1);
-	if (!zram_slot_trylock(zram, ZRAM_DELTA_SLOT)) {
-		zram_slot_unlock(zram, 1);
-		return -EAGAIN;
+	/* Base then targets in ascending order. Never wait with multiple locks. */
+	for (i = 0; i <= d->count; i++) {
+		index = i + 1;
+		if (!zram_slot_trylock(zram, index))
+			goto unlock;
+		locked++;
 	}
-	if (!zram_delta_match(zram, 1, &snapshot[0]) ||
-	    !zram_delta_match(zram, ZRAM_DELTA_SLOT, &snapshot[1]))
-		goto unlock;
-	ret = charon_sddc_slot_publish(&d->slot, record, &old);
-	if (ret)
-		goto unlock;
-	charon_sddc_record_put(old);
-	zram_free_page(zram, ZRAM_DELTA_SLOT);
-	/* The independent record is accounted in its slab budget, not zsmalloc. */
-	zram->sddc_delta = d;
-	zram_set_obj_size(zram, ZRAM_DELTA_SLOT, used);
-	atomic64_inc(&zram->stats.pages_stored);
+	ret = -ESTALE;
+	for (i = 0; i <= d->count; i++)
+		if (!zram_delta_match(zram, i + 1, &snap[i]))
+			goto unlock;
+
+	for (i = 0; i < d->count; i++) {
+		index = i + ZRAM_DELTA_FIRST;
+		zram_free_page(zram, index);
+		zram_set_obj_size(zram, index, used[i]);
+		atomic64_inc(&zram->stats.pages_stored);
+	}
+	smp_store_release(&zram->sddc_delta, d);
+	ret = 0;
 unlock:
-	zram_slot_unlock(zram, ZRAM_DELTA_SLOT);
-	zram_slot_unlock(zram, 1);
+	while (locked)
+		zram_slot_unlock(zram, locked--);
 	return ret;
 }
 
-static int zram_sddc_delta_run(struct zram *zram)
+static int zram_sddc_delta_run(struct zram *zram, unsigned int count)
 {
-	struct zram_delta_snapshot snap[2];
+	struct zram_delta_snapshot snap[ZRAM_DELTA_MAX + 1];
+	unsigned int used[ZRAM_DELTA_MAX];
 	struct zram_sddc_delta_fixture *d;
 	struct crypto_comp *tfm = NULL;
 	struct charon_sddc_base *base = NULL;
-	struct charon_sddc_record *record = NULL;
+	struct charon_sddc_record *record = NULL, *old;
 	struct page *page;
 	u8 *work, *left, *right, *payload, *scratch, *frame, *expected;
-	unsigned int compressed = 2 * PAGE_SIZE, used, base_len;
+	unsigned int compressed = 2 * PAGE_SIZE, base_len, i;
 	u64 base_generation;
 	u32 crc;
+	long before;
 	int ret = -ENOMEM;
 	const char *stage = "alloc";
 
 	lockdep_assert_held_write(&zram->init_lock);
-	if (!zram->sddc_shadow || zram->sddc_delta ||
+	if (!count || count > ZRAM_DELTA_MAX ||
+	    !zram->sddc_shadow || zram->sddc_delta ||
 	    zram->disksize != 16 * SZ_1M || atomic_read(&zram->alias_slots))
 		return -EINVAL;
 #ifdef CONFIG_ZRAM_WRITEBACK
@@ -4088,6 +4110,8 @@ static int zram_sddc_delta_run(struct zram *zram)
 	d = kzalloc(sizeof(*d), GFP_NOIO);
 	if (!d)
 		return -ENOMEM;
+	d->count = count;
+	spin_lock_init(&d->state_lock);
 	charon_sddc_pool_init(&d->pool, PAGE_SIZE * 2);
 	charon_sddc_budget_init(&d->budget, PAGE_SIZE);
 	page = alloc_page(GFP_NOIO);
@@ -4109,17 +4133,10 @@ static int zram_sddc_delta_run(struct zram *zram)
 	scratch = payload + 2 * PAGE_SIZE;
 	frame = scratch + PAGE_SIZE;
 	expected = frame + PAGE_SIZE;
-	stage = "snapshot";
+	stage = "base_snapshot";
 	ret = zram_delta_snapshot(zram, 1, page, left, &snap[0]);
-	if (!ret)
-		ret = zram_delta_snapshot(zram, ZRAM_DELTA_SLOT, page, right, &snap[1]);
 	if (ret)
 		goto free;
-	stage = "same_page";
-	if (!memcmp(left, right, PAGE_SIZE)) {
-		ret = -ENODATA;
-		goto free;
-	}
 	stage = "base_compress";
 	ret = crypto_comp_compress(tfm, left, PAGE_SIZE, payload, &compressed);
 	if (ret)
@@ -4130,50 +4147,74 @@ static int zram_sddc_delta_run(struct zram *zram)
 	if (ret)
 		goto free;
 	charon_sddc_base_payload(base, &base_len, &crc, &base_generation);
-	stage = "encode";
-	ret = charon_sddc_lz4kd_try(tfm, left, right, scratch, frame,
-				   PAGE_SIZE, snap[1].size, 128, 32, &used);
-	if (ret)
-		goto free;
-	d->slot.domain = ZRAM_DELTA_DOMAIN;
-	d->slot.generation = snap[1].generation;
-	stage = "record_create";
-	ret = charon_sddc_record_new(&d->budget, base, base_generation,
-				     d->slot.domain, d->slot.generation,
-				     frame, used, &record);
-	if (ret)
-		goto free;
-	stage = "record_budget";
-	if (atomic_long_read(&d->budget.bytes) >= snap[1].size) {
-		ret = -ENOSPC;
-		goto free;
+	for (i = 0; i < count; i++) {
+		struct charon_sddc_slot *slot = &d->slots[i];
+
+		stage = "target_snapshot";
+		ret = zram_delta_snapshot(zram, i + ZRAM_DELTA_FIRST, page,
+					  right, &snap[i + 1]);
+		if (ret)
+			goto free;
+		stage = "same_page";
+		if (!memcmp(left, right, PAGE_SIZE)) {
+			ret = -ENODATA;
+			goto free;
+		}
+		stage = "encode";
+		ret = charon_sddc_lz4kd_try(tfm, left, right, scratch, frame,
+					   PAGE_SIZE, snap[i + 1].size,
+					   128, 32, &used[i]);
+		if (ret)
+			goto free;
+		slot->domain = ZRAM_DELTA_DOMAIN;
+		slot->generation = snap[i + 1].generation;
+		before = atomic_long_read(&d->budget.bytes);
+		stage = "record_create";
+		ret = charon_sddc_record_new(&d->budget, base, base_generation,
+					     slot->domain, slot->generation,
+					     frame, used[i], &record);
+		if (ret)
+			goto free;
+		stage = "record_budget";
+		if (atomic_long_read(&d->budget.bytes) - before >= snap[i + 1].size) {
+			ret = -ENOSPC;
+			goto free;
+		}
+		stage = "reconstruct";
+		ret = charon_sddc_record_read(record, tfm, d->read_workspace,
+					      scratch, expected);
+		if (ret || memcmp(expected, right, PAGE_SIZE)) {
+			ret = -EIO;
+			goto free;
+		}
+		stage = "direct_decoder_check";
+		ret = charon_sddc_record_read_generic(record, d->read_workspace,
+						      scratch, expected);
+		if (ret || memcmp(expected, right, PAGE_SIZE)) {
+			ret = -EIO;
+			goto free;
+		}
+		stage = "single_page_decoder_check";
+		ret = charon_sddc_record_read_generic(record, d->read_workspace,
+						      NULL, expected);
+		if (ret)
+			goto free; /* Unsupported frames keep all native objects. */
+		if (memcmp(expected, right, PAGE_SIZE)) {
+			ret = -EIO;
+			goto free;
+		}
+		stage = "stage_record";
+		ret = charon_sddc_slot_publish(slot, record, &old);
+		if (ret)
+			goto free;
+		charon_sddc_record_put(old);
+		charon_sddc_record_put(record);
+		record = NULL;
 	}
-	stage = "reconstruct";
-	ret = charon_sddc_record_read(record, tfm, d->read_workspace,
-				      scratch, expected);
-	if (ret || memcmp(expected, right, PAGE_SIZE)) {
-		ret = -EIO;
-		goto free;
-	}
-	stage = "direct_decoder_check";
-	ret = charon_sddc_record_read_generic(record, d->read_workspace, scratch, expected);
-	if (ret || memcmp(expected, right, PAGE_SIZE)) {
-		ret = -EIO;
-		goto free;
-	}
-	stage = "single_page_decoder_check";
-	ret = charon_sddc_record_read_generic(record, d->read_workspace, NULL, expected);
-	if (ret)
-		goto free; /* Unsupported frames keep their native ZRAM object. */
-	if (memcmp(expected, right, PAGE_SIZE)) {
-		ret = -EIO;
-		goto free;
-	}
-	/* Record readers cannot depend on the transient encode transform. */
 	crypto_free_comp(tfm);
 	tfm = NULL;
 	stage = "publish";
-	ret = zram_delta_publish(zram, d, record, snap, used);
+	ret = zram_delta_publish(zram, d, snap, used);
 free:
 	if (!IS_ERR_OR_NULL(tfm))
 		crypto_free_comp(tfm);
@@ -4198,11 +4239,13 @@ static ssize_t charon_sddc_delta_fixture_store(struct device *dev,
 {
 	struct zram *zram = dev_to_zram(dev);
 	struct gendisk *disk = zram->disk;
+	unsigned int count;
 	int ret;
 
 	if (!charon_alias_enabled || strcmp(disk->disk_name, "zram1"))
 		return -EOPNOTSUPP;
-	if (!sysfs_streq(buf, "1"))
+	if (kstrtouint(buf, 10, &count) ||
+	    (count != 1 && count != 8 && count != ZRAM_DELTA_MAX))
 		return -EINVAL;
 	mutex_lock(&disk->open_mutex);
 	if (disk_openers(disk) || zram->claim) {
@@ -4214,7 +4257,7 @@ static ssize_t charon_sddc_delta_fixture_store(struct device *dev,
 	ret = sync_blockdev(disk->part0);
 	if (!ret) {
 		down_write(&zram->init_lock);
-		ret = zram_sddc_delta_run(zram);
+		ret = zram_sddc_delta_run(zram, count);
 		up_write(&zram->init_lock);
 	}
 	mutex_lock(&disk->open_mutex);
@@ -4239,12 +4282,12 @@ static ssize_t charon_sddc_delta_stat_show(struct device *dev,
 		zsmalloc_pages = zs_get_total_pages(zram->mem_pool);
 	d = zram->sddc_delta;
 	if (d) {
-		zram_slot_lock(zram, ZRAM_DELTA_SLOT);
+		spin_lock(&d->state_lock);
 		context = ksize(d);
 		workspace = ksize(d->read_workspace);
 		base = d->pool.bytes;
 		record = atomic_long_read(&d->budget.bytes);
-		zram_slot_unlock(zram, ZRAM_DELTA_SLOT);
+		spin_unlock(&d->state_lock);
 	}
 	up_read(&zram->init_lock);
 	return sysfs_emit(buf,
