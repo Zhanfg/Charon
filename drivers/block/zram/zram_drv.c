@@ -45,6 +45,7 @@
 #include "zram_drv.h"
 #ifdef CONFIG_ZRAM_CHARON_SDDC_DELTA_FIXTURE
 #include <linux/crypto.h>
+#include <linux/lz4kd.h>
 #include "charon_sddc_delta.h"
 #include "charon_sddc_lz4kd.h"
 #include "charon_sddc_record.h"
@@ -2101,6 +2102,8 @@ static void zram_free_page(struct zram *zram, size_t index)
 		charon_sddc_slot_invalidate(&zram->sddc_delta->slot,
 					   ZRAM_DELTA_DOMAIN, &record);
 		charon_sddc_record_put(record);
+		/* The scratch cache has at most one base and no outside pins. */
+		charon_sddc_pool_trim(&zram->sddc_delta->pool);
 		goto out;
 	}
 #endif
@@ -4094,7 +4097,7 @@ static int zram_sddc_delta_run(struct zram *zram)
 	d->read_workspace = kmalloc(2 * PAGE_SIZE, GFP_NOIO);
 	if (!page || !work || !d->read_workspace)
 		goto free;
-	d->tfm = crypto_alloc_comp("lz4kd", 0, 0);
+	d->tfm = crypto_alloc_comp("lz4kd-generic", 0, 0);
 	if (IS_ERR(d->tfm)) {
 		ret = PTR_ERR(d->tfm);
 		goto free;
@@ -4190,11 +4193,54 @@ static ssize_t charon_sddc_delta_fixture_store(struct device *dev,
 	return ret ? ret : len;
 }
 static DEVICE_ATTR_WO(charon_sddc_delta_fixture);
+
+static ssize_t charon_sddc_delta_stat_show(struct device *dev,
+					   struct device_attribute *attr, char *buf)
+{
+	struct zram *zram = dev_to_zram(dev);
+	struct zram_sddc_delta_fixture *d;
+	size_t context = 0, workspace = 0, base = 0, record = 0;
+	size_t transform = 0, encode_vmalloc = 0;
+	u64 zsmalloc_pages = 0;
+
+	if (strcmp(zram->disk->disk_name, "zram1"))
+		return -EOPNOTSUPP;
+	down_read(&zram->init_lock);
+	if (init_done(zram))
+		zsmalloc_pages = zs_get_total_pages(zram->mem_pool);
+	d = zram->sddc_delta;
+	if (d) {
+		zram_slot_lock(zram, ZRAM_DELTA_SLOT);
+		context = ksize(d);
+		workspace = ksize(d->read_workspace);
+		base = d->pool.bytes;
+		record = atomic_long_read(&d->budget.bytes);
+		/*
+		 * This exact legacy comp allocation returns the start of the
+		 * tfm slab object. Its generic codec also vmallocs encode state.
+		 * The page-rounded payload excludes vmalloc bookkeeping.
+		 */
+		transform = ksize(crypto_comp_tfm(d->tfm));
+		encode_vmalloc = PAGE_ALIGN(lz4kd_encode_state_bytes_min());
+		zram_slot_unlock(zram, ZRAM_DELTA_SLOT);
+	}
+	up_read(&zram->init_lock);
+	return sysfs_emit(buf,
+			  "zsmalloc_backing_bytes=%llu delta_context_slab_bytes=%zu "
+			  "delta_read_slab_bytes=%zu delta_base_slab_bytes=%zu "
+			  "delta_record_slab_bytes=%zu delta_transform_slab_bytes=%zu "
+			  "delta_encoder_pages_bytes=%zu delta_owned_lower_bound_bytes=%zu\n",
+			  zsmalloc_pages << PAGE_SHIFT, context, workspace, base,
+			  record, transform, encode_vmalloc,
+			  context + workspace + base + record + transform + encode_vmalloc);
+}
+static DEVICE_ATTR(charon_sddc_delta_stat, 0400, charon_sddc_delta_stat_show, NULL);
 #endif
 
 static struct attribute *zram_disk_attrs[] = {
 #ifdef CONFIG_ZRAM_CHARON_SDDC_DELTA_FIXTURE
 	&dev_attr_charon_sddc_delta_fixture.attr,
+	&dev_attr_charon_sddc_delta_stat.attr,
 #endif
 #ifdef CONFIG_ZRAM_CHARON_SDDC_ALIAS_FIXTURE
 	&dev_attr_charon_sddc_alias_fixture.attr,
