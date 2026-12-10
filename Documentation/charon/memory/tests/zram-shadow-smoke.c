@@ -1079,6 +1079,96 @@ static int packed_pair_comparison(dev_t expected, int aligned)
 	return 0;
 }
 
+struct packed_hotplug_io {
+	atomic_uint completed;
+	atomic_bool stop, failed;
+};
+
+static void *packed_hotplug_reader(void *opaque)
+{
+	struct packed_hotplug_io *io = opaque;
+	unsigned char want[2][PAGE_BYTES] __attribute__((aligned(PAGE_BYTES)));
+	unsigned char got[2][PAGE_BYTES] __attribute__((aligned(PAGE_BYTES)));
+
+	recompress_page(want[0], 2);
+	recompress_page(want[1], 6);
+	for (unsigned int i = 0; i < 4096 && !atomic_load(&io->stop); ++i) {
+		if (pread(fd, got, sizeof(got), PAGE_BYTES) != sizeof(got) ||
+		    memcmp(want, got, sizeof(want))) {
+			atomic_store(&io->failed, 1);
+			break;
+		}
+		atomic_fetch_add(&io->completed, 1);
+	}
+	return NULL;
+}
+
+static int await_packed_reads(struct packed_hotplug_io *io, unsigned int target)
+{
+	for (unsigned int i = 0; i < 3000 && !atomic_load(&io->failed); ++i) {
+		if (atomic_load(&io->completed) >= target)
+			return 0;
+		usleep(1000);
+	}
+	return -1;
+}
+
+static int read_cpu1_online(char expected)
+{
+	char text[16];
+
+	if (read_text("/sys/devices/system/cpu/cpu1/online", text, sizeof(text)) ||
+	    text[0] != expected)
+		return -1;
+	return 0;
+}
+
+static int packed_pair_cpu_hotplug(void)
+{
+	const char *path = "/sys/devices/system/cpu/cpu1/online";
+	struct packed_hotplug_io io = { 0 };
+	unsigned long long blocks, reads, writes, before_reads, before_writes;
+	unsigned int offline_start, online_start, offline_done = 0, online_done = 0;
+	int rc = -1, touched = 0;
+	pthread_t worker;
+
+	if (!isolated_guest() || swap_active || fd < 0 || read_cpu1_online('1') ||
+	    bd_numbers(&blocks, &before_reads, &before_writes) || blocks != 1 ||
+	    pthread_create(&worker, NULL, packed_hotplug_reader, &io))
+		return -1;
+
+	if (await_packed_reads(&io, 4))
+		goto done;
+	touched = 1;
+	if (write_text(path, "0") || read_cpu1_online('0'))
+		goto done;
+	offline_start = atomic_load(&io.completed);
+	if (await_packed_reads(&io, offline_start + 4) || read_cpu1_online('0'))
+		goto done;
+	offline_done = atomic_load(&io.completed) - offline_start;
+	if (write_text(path, "1") || read_cpu1_online('1'))
+		goto done;
+	touched = 0;
+	online_start = atomic_load(&io.completed);
+	if (await_packed_reads(&io, online_start + 4))
+		goto done;
+	online_done = atomic_load(&io.completed) - online_start;
+	rc = 0;
+done:
+	atomic_store(&io.stop, 1);
+	if (touched && (write_text(path, "1") || read_cpu1_online('1')))
+		rc = -1;
+	if (pthread_join(worker, NULL))
+		abort(); /* Never allow stack-owned I/O state to outlive this test. */
+	if (rc || read_cpu1_online('1') || atomic_load(&io.failed) ||
+	    bd_numbers(&blocks, &reads, &writes) || blocks != 1 ||
+	    reads != before_reads + atomic_load(&io.completed) || writes != before_writes)
+		return -1;
+	printf("CHARON_PACKED_HOTPLUG_PASS offline_pairs=%u online_pairs=%u restored=1 exact_readback=1\n",
+	       offline_done, online_done);
+	return 0;
+}
+
 static int packed_aligned_batch_read(dev_t expected)
 {
 	unsigned char want[2][PAGE_BYTES] __attribute__((aligned(PAGE_BYTES)));
@@ -1106,12 +1196,15 @@ static int packed_aligned_batch_read(dev_t expected)
 	    blocks != 1 || reads != before_reads + 1 || writes != before_writes + 1)
 		return -1;
 
+	if (packed_pair_cpu_hotplug() || bd_numbers(&blocks, &before_reads, &writes) ||
+	    blocks != 1 || writes != before_writes + 1)
+		return -1;
 	/* After replacement, an aligned read must fall back for mixed slots. */
 	recompress_page(want[0], 17);
 	if (pwrite(fd, want[0], PAGE_BYTES, PAGE_BYTES) != PAGE_BYTES ||
 	    pread(fd, got, sizeof(got), PAGE_BYTES) != sizeof(got) ||
 	    memcmp(got, want, sizeof(want)) || bd_numbers(&blocks, &reads, &writes) ||
-	    blocks != 1 || reads != before_reads + 2 || writes != before_writes + 1 ||
+	    blocks != 1 || reads != before_reads + 1 || writes != before_writes + 1 ||
 	    ioctl(fd, BLKDISCARD, range) || bd_numbers(&blocks, &reads, &writes) || blocks)
 		return -1;
 	return 0;
