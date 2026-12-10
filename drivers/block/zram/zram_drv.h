@@ -59,6 +59,9 @@ enum zram_pageflags {
 
 	ZRAM_COMP_PRIORITY_BIT1, /* First bit of comp priority index */
 	ZRAM_COMP_PRIORITY_BIT2, /* Second bit of comp priority index */
+#ifdef CONFIG_ZRAM_CHARON_WB_COMPRESSED
+	ZRAM_WB_PACKED,	/* explicit format; never guessed from stored bytes */
+#endif
 
 	__NR_ZRAM_PAGEFLAGS,
 };

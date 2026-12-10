@@ -749,6 +749,7 @@ struct zram_wb_read_ctx {
 	u32 index;
 	u16 size;
 	u8 priority;
+	bool packed;
 #endif
 };
 
@@ -768,26 +769,41 @@ static void zram_wb_finish_read(struct zram_wb_read_ctx *ctx, blk_status_t statu
 }
 
 #ifdef CONFIG_ZRAM_CHARON_WB_COMPRESSED
+static int zram_wb_decode_payload(const u8 *block, u32 index, u16 size,
+				  u8 priority, bool packed, const u8 **data)
+{
+	int ret;
+
+	*data = NULL;
+	if (packed)
+		return charon_pack_lookup(block, PAGE_SIZE, index, size, priority,
+					   ZRAM_MAX_COMPS, data);
+	ret = charon_wb_frame_verify(block, PAGE_SIZE, index, size, priority);
+	if (!ret)
+		*data = block + CHARON_WB_HEADER;
+	return ret;
+}
+
 static void zram_wb_decode_work(struct work_struct *work)
 {
 	struct zram_wb_read_ctx *ctx = container_of(work, struct zram_wb_read_ctx, work);
 	struct zram *zram = ctx->zram;
 	struct zcomp_strm *stream;
 	struct zcomp *comp;
-	const u8 *src;
+	const u8 *src, *payload;
 	void *dst;
 	int ret;
 
 	src = kmap_local_page(ctx->bounce);
-	ret = charon_wb_frame_verify(src, PAGE_SIZE, ctx->index,
-				     ctx->size, ctx->priority);
+	ret = zram_wb_decode_payload(src, ctx->index, ctx->size, ctx->priority,
+				     ctx->packed, &payload);
 	comp = ctx->priority < ZRAM_MAX_COMPS ? zram->comps[ctx->priority] : NULL;
 	if (!ret && !comp)
 		ret = -EILSEQ;
 	if (!ret) {
 		stream = zcomp_stream_get(comp);
 		dst = kmap_local_page(ctx->destination);
-		ret = zcomp_decompress(stream, src + CHARON_WB_HEADER, ctx->size, dst);
+		ret = zcomp_decompress(stream, payload, ctx->size, dst);
 		kunmap_local(dst);
 		zcomp_stream_put(comp);
 	}
@@ -1093,7 +1109,7 @@ static int read_from_bdev_pinned(struct zram *zram, struct page *page,
 	ctx->entry = entry;
 #ifdef CONFIG_ZRAM_CHARON_WB_COMPRESSED
 	ctx->bounce = NULL;
-	if (ctx->size) {
+	if (ctx->size || ctx->packed) {
 		ctx->bounce = alloc_page(GFP_NOIO);
 		if (!ctx->bounce) {
 			free_block_bdev(zram, entry);
@@ -1973,6 +1989,9 @@ static void zram_free_page(struct zram *zram, size_t index)
 
 	if (zram_test_flag(zram, index, ZRAM_WB)) {
 		zram_clear_flag(zram, index, ZRAM_WB);
+#ifdef CONFIG_ZRAM_CHARON_WB_COMPRESSED
+		zram_clear_flag(zram, index, ZRAM_WB_PACKED);
+#endif
 		free_block_bdev(zram, zram_get_element(zram, index));
 		goto out;
 	}
@@ -2330,6 +2349,30 @@ static void zram_wb_packed_layout_test(struct kunit *test)
 						 11, sizeof(second), 1, 2, &out), -EILSEQ);
 }
 
+static void zram_wb_decode_dispatch_test(struct kunit *test)
+{
+	static const u8 a[] = { 14, 37 }, b[] = { 21, 40, 55 };
+	struct charon_pack_item items[] = {
+		{ a, 3, sizeof(a), 0 },
+		{ b, 4, sizeof(b), 0 },
+	};
+	const u8 *out;
+	u8 *block = kunit_kzalloc(test, PAGE_SIZE, GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, block);
+	KUNIT_ASSERT_EQ(test, charon_pack_encode(block, PAGE_SIZE, items, 2, 1), 0);
+	KUNIT_ASSERT_EQ(test, zram_wb_decode_payload(block, 4, sizeof(b), 0, true, &out), 0);
+	KUNIT_EXPECT_EQ(test, memcmp(out, b, sizeof(b)), 0);
+	KUNIT_EXPECT_EQ(test, zram_wb_decode_payload(block, 4, sizeof(b), 0, false, &out), -EILSEQ);
+	KUNIT_EXPECT_PTR_EQ(test, out, NULL);
+	memcpy(block + CHARON_WB_HEADER, b, sizeof(b));
+	charon_wb_frame_finish(block, PAGE_SIZE, 4, sizeof(b), 0);
+	KUNIT_ASSERT_EQ(test, zram_wb_decode_payload(block, 4, sizeof(b), 0, false, &out), 0);
+	KUNIT_EXPECT_EQ(test, memcmp(out, b, sizeof(b)), 0);
+	KUNIT_EXPECT_EQ(test, zram_wb_decode_payload(block, 4, sizeof(b), 0, true, &out), -EILSEQ);
+	KUNIT_EXPECT_PTR_EQ(test, out, NULL);
+}
+
 static void zram_wb_frame_test(struct kunit *test)
 {
 	u8 buffer[128];
@@ -2389,6 +2432,7 @@ static struct kunit_case zram_shadow_cases[] = {
 #endif
 #ifdef CONFIG_ZRAM_CHARON_WB_COMPRESSED
 	KUNIT_CASE(zram_wb_frame_test),
+	KUNIT_CASE(zram_wb_decode_dispatch_test),
 	KUNIT_CASE(zram_wb_packed_layout_test),
 	KUNIT_CASE(zram_wb_packed_ownership_test),
 	KUNIT_CASE(zram_wb_packed_revalidate_test),
@@ -2538,6 +2582,7 @@ retry:
 #ifdef CONFIG_ZRAM_CHARON_WB_COMPRESSED
 		if (ctx) {
 			ctx->size = zram_get_obj_size(zram, index);
+			ctx->packed = zram_test_flag(zram, index, ZRAM_WB_PACKED);
 			ctx->index = index;
 			ctx->priority = zram_get_priority(zram, index);
 		}
