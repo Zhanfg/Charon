@@ -168,3 +168,12 @@ config ZRAM_CHARON_SDDC_ALIAS_FIXTURE
 	  Requires charon_sddc_alias_test=1 and a closed 16 MiB zram1 with no
 	  backing device. Only build in a disposable guest without Swap.
 	  Does not implement Delta, cross-application sharing or a compressor.
+
+config ZRAM_CHARON_SDDC_DELTA_FIXTURE
+	bool "Charon disposable ZRAM Delta fixture"
+	depends on ZRAM_CHARON_SDDC_ALIAS_FIXTURE && CRYPTO_LZ4KD=y
+	default n
+	help
+	  Exercise a real immutable Delta record in scratch zram1 slot 2.
+	  Uses the independent LZ4KD adapter and a bounded owned workspace.
+	  No Swap, disk backing, automatic sharing, or default change.

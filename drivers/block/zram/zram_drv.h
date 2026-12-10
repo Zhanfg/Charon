@@ -118,6 +118,9 @@ struct zram {
 	/* Scratch slots 1 and 2; lifetime survives stopping the observer. */
 	atomic_t alias_slots;
 #endif
+#ifdef CONFIG_ZRAM_CHARON_SDDC_DELTA_FIXTURE
+	struct zram_sddc_delta_fixture *sddc_delta;
+#endif
 #ifdef CONFIG_ZRAM_CHARON_SDDC_SHADOW
 	struct zram_sddc_shadow *sddc_shadow;
 	bool sddc_shadow_requested;
