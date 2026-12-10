@@ -410,6 +410,7 @@
   __tracepoint_android_vh_cpu_cgroup_css_free
   __tracepoint_android_vh_cpufreq_acct_update_power
   __tracepoint_android_vh_customize_alloc_gfp
+  __tracepoint_android_vh_mm_get_zone_mark
   __tracepoint_android_vh_del_page_from_lrulist
   __tracepoint_android_vh_dm_bufio_shrink_scan_bypass
   __tracepoint_android_vh_do_futex
