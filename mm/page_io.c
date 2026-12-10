@@ -42,7 +42,7 @@
 #undef CREATE_TRACE_POINTS
 #endif
 
-static void __end_swap_bio_write(struct bio *bio)
+static void __end_swap_bio_write(struct bio *bio, const sector_t *charon_sector)
 {
 	struct folio *folio = bio_first_folio_all(bio);
 
@@ -61,12 +61,18 @@ static void __end_swap_bio_write(struct bio *bio)
 				     (unsigned long long)bio->bi_iter.bi_sector);
 		folio_clear_reclaim(folio);
 	}
+#ifdef CONFIG_CHARON_KCOMPRESSD_FIXTURE
+	if (charon_sector)
+		trace_charon_kcompressd_write_done(*charon_sector,
+			blk_status_to_errno(bio->bi_status), folio_test_dirty(folio),
+			folio_test_reclaim(folio), folio_test_writeback(folio));
+#endif
 	folio_end_writeback(folio);
 }
 
 static void end_swap_bio_write(struct bio *bio)
 {
-	__end_swap_bio_write(bio);
+	__end_swap_bio_write(bio, NULL);
 	bio_put(bio);
 }
 
@@ -377,11 +383,12 @@ static void charon_compress_run(struct work_struct *work)
 		container_of(work, struct charon_compress_job, work);
 	unsigned int slot = job - charon_compress_jobs;
 	unsigned int noio;
+	sector_t sector = job->bio.bi_iter.bi_sector;
 
 	noio = memalloc_noio_save();
 	submit_bio_wait(&job->bio);
 	memalloc_noio_restore(noio);
-	__end_swap_bio_write(&job->bio);
+	__end_swap_bio_write(&job->bio, &sector);
 	bio_uninit(&job->bio);
 	folio_put(job->folio);
 	put_swap_device(job->sis);
@@ -506,7 +513,7 @@ static void swap_writepage_bdev_sync(struct page *page,
 
 	submit_bio_wait(&bio);
 	charon_swap_owner_end(&owner);
-	__end_swap_bio_write(&bio);
+	__end_swap_bio_write(&bio, NULL);
 #ifdef CONFIG_CHARON_KCOMPRESSD_FIXTURE
 	if (full)
 		trace_charon_kcompressd_sync_fallback(blk_status_to_errno(bio.bi_status));
