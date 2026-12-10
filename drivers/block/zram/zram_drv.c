@@ -2065,6 +2065,112 @@ static int zram_wb_pack_finish(struct zram *zram,
 	return 0;
 }
 
+/* Revalidate all real slot identities with no waiting or partial lock result. */
+struct zram_wb_pack_slot {
+	u64 generation;
+	unsigned long handle;
+	u32 index;
+	u16 size;
+	u8 priority;
+};
+
+static void zram_wb_pack_unlock(struct zram *zram,
+			       const struct zram_wb_pack_slot *slots, unsigned int n)
+{
+	while (n)
+		zram_slot_unlock(zram, slots[--n].index);
+}
+
+/*
+ * Caller holds init_lock to pin disk metadata and the shadow context. On
+ * success the caller owns all slot locks; on failure it owns none. The
+ * handle value is only compared under lock, never dereferenced.
+ */
+static int zram_wb_pack_lock_match(struct zram *zram,
+				  const struct zram_wb_pack_slot *slots, unsigned int n)
+{
+	unsigned int i, locked = 0;
+	int ret = -EAGAIN;
+
+	if (!zram->sddc_shadow || !charon_pack_count_valid(n))
+		return -EINVAL;
+	for (i = 0; i < n; i++) {
+		if (slots[i].index >= (zram->disksize >> PAGE_SHIFT) ||
+		    (i && slots[i - 1].index >= slots[i].index) ||
+		    !slots[i].generation || slots[i].generation == U64_MAX ||
+		    !slots[i].handle || !slots[i].size ||
+		    slots[i].priority >= ZRAM_MAX_COMPS)
+			return -EINVAL;
+	}
+
+	for (i = 0; i < n; i++) {
+		const struct zram_wb_pack_slot *snap = &slots[i];
+		u32 idx = snap->index;
+
+		if (!zram_slot_trylock(zram, idx))
+			goto out;
+		locked++;
+		if (!zram_shadow_eligible(zram, idx) ||
+		    zram_shadow_epoch(zram->sddc_shadow, idx, false) != snap->generation ||
+		    zram_get_handle(zram, idx) != snap->handle ||
+		    zram_get_obj_size(zram, idx) != snap->size ||
+		    zram_get_priority(zram, idx) != snap->priority)
+			goto out;
+	}
+	return 0;
+out:
+	zram_wb_pack_unlock(zram, slots, locked);
+	return ret;
+}
+
+static void zram_wb_packed_revalidate_test(struct kunit *test)
+{
+	struct zram_wb_pack_slot slots[] = {
+		{ .index = 0, .handle = 1, .size = 120, .generation = 1 },
+		{ .index = 2, .handle = 2, .size = 180, .generation = 1 },
+	};
+	struct zram_table_entry table[3] = { };
+	struct zram zram = { .table = table, .disksize = 3 * PAGE_SIZE };
+	struct zram_sddc_shadow *shadow;
+	int ret;
+
+	shadow = kunit_kzalloc(test, sizeof(*shadow), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, shadow);
+	spin_lock_init(&shadow->epoch_lock);
+	zram.sddc_shadow = shadow;
+	for (unsigned int i = 0; i < ARRAY_SIZE(slots); i++) {
+		u32 idx = slots[i].index;
+
+		zram_set_handle(&zram, idx, slots[i].handle);
+		zram_set_obj_size(&zram, idx, slots[i].size);
+		zram_shadow_invalidate(&zram, idx);
+	}
+
+	ret = zram_wb_pack_lock_match(&zram, slots, ARRAY_SIZE(slots));
+	if (!ret)
+		zram_wb_pack_unlock(&zram, slots, ARRAY_SIZE(slots));
+	KUNIT_ASSERT_EQ(test, ret, 0);
+
+	/* Hold the second lock so the first would leak on partial failure. */
+	zram_slot_lock(&zram, 2);
+	ret = zram_wb_pack_lock_match(&zram, slots, ARRAY_SIZE(slots));
+	zram_slot_unlock(&zram, 2);
+	KUNIT_EXPECT_EQ(test, ret, -EAGAIN);
+	KUNIT_ASSERT_FALSE(test, zram_test_flag(&zram, 0, ZRAM_LOCK));
+
+	/* Unchanged handle/size are not sufficient after a generation change. */
+	zram_shadow_invalidate(&zram, 2);
+	ret = zram_wb_pack_lock_match(&zram, slots, ARRAY_SIZE(slots));
+	if (!ret)
+		zram_wb_pack_unlock(&zram, slots, ARRAY_SIZE(slots));
+	KUNIT_EXPECT_EQ(test, ret, -EAGAIN);
+	KUNIT_EXPECT_FALSE(test, zram_test_flag(&zram, 2, ZRAM_LOCK));
+	slots[1].index = 0;
+	KUNIT_EXPECT_EQ(test, zram_wb_pack_lock_match(&zram, slots, ARRAY_SIZE(slots)), -EINVAL);
+	slots[1].index = 3;
+	KUNIT_EXPECT_EQ(test, zram_wb_pack_lock_match(&zram, slots, ARRAY_SIZE(slots)), -EINVAL);
+}
+
 static void zram_wb_packed_ownership_test(struct kunit *test)
 {
 	DECLARE_BITMAP(bits, 2) = { 0 };
@@ -2177,6 +2283,7 @@ static struct kunit_case zram_shadow_cases[] = {
 	KUNIT_CASE(zram_wb_frame_test),
 	KUNIT_CASE(zram_wb_packed_layout_test),
 	KUNIT_CASE(zram_wb_packed_ownership_test),
+	KUNIT_CASE(zram_wb_packed_revalidate_test),
 #endif
 #ifdef CONFIG_ZRAM_CHARON_WB_LIFETIME
 	KUNIT_CASE(zram_wb_reference_test),
