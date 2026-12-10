@@ -23,6 +23,7 @@
 #include <linux/buffer_head.h>
 #include <linux/device.h>
 #include <linux/highmem.h>
+#include <linux/sizes.h>
 #include <linux/slab.h>
 #include <linux/backing-dev.h>
 #include <linux/string.h>
@@ -107,6 +108,16 @@ static void zram_slot_lock(struct zram *zram, u32 index)
 static void zram_slot_unlock(struct zram *zram, u32 index)
 {
 	bit_spin_unlock(ZRAM_LOCK, &zram->table[index].flags);
+}
+
+/* Slot lock (or complete I/O quiescence) required by callers. */
+static bool zram_sddc_is_alias(struct zram *zram, u32 index)
+{
+#ifdef CONFIG_ZRAM_CHARON_SDDC_ALIAS_FIXTURE
+	if (index == 1 || index == 2)
+		return atomic_read(&zram->alias_slots) & BIT(index - 1);
+#endif
+	return false;
 }
 
 static inline bool init_done(struct zram *zram)
@@ -343,6 +354,7 @@ static void mark_idle(struct zram *zram, ktime_t cutoff)
 		 */
 		zram_slot_lock(zram, index);
 		if (!zram_allocated(zram, index) ||
+		    zram_sddc_is_alias(zram, index) ||
 		    zram_test_flag(zram, index, ZRAM_WB) ||
 		    zram_test_flag(zram, index, ZRAM_UNDER_WB) ||
 		    zram_test_flag(zram, index, ZRAM_SAME)) {
@@ -957,9 +969,10 @@ static ssize_t writeback_store(struct device *dev,
 		if (!zram_allocated(zram, index))
 			goto next;
 
-		if (zram_test_flag(zram, index, ZRAM_WB) ||
-				zram_test_flag(zram, index, ZRAM_SAME) ||
-				zram_test_flag(zram, index, ZRAM_UNDER_WB))
+		if (zram_sddc_is_alias(zram, index) ||
+		    zram_test_flag(zram, index, ZRAM_WB) ||
+		    zram_test_flag(zram, index, ZRAM_SAME) ||
+		    zram_test_flag(zram, index, ZRAM_UNDER_WB))
 			goto next;
 
 		if (mode & IDLE_WRITEBACK &&
@@ -1590,6 +1603,7 @@ static u64 zram_shadow_epoch(struct zram_sddc_shadow *s, u32 index, bool advance
 static bool zram_shadow_eligible(struct zram *zram, u32 index)
 {
 	return zram_get_handle(zram, index) &&
+	       !zram_sddc_is_alias(zram, index) &&
 	       !zram_test_flag(zram, index, ZRAM_SAME) &&
 	       !zram_test_flag(zram, index, ZRAM_HUGE) &&
 	       !zram_test_flag(zram, index, ZRAM_WB) &&
@@ -1957,6 +1971,9 @@ static void zram_meta_free(struct zram *zram, u64 disksize)
 	/* Free all pages that are still in this zram device */
 	for (index = 0; index < num_pages; index++)
 		zram_free_page(zram, index);
+#ifdef CONFIG_ZRAM_CHARON_SDDC_ALIAS_FIXTURE
+	WARN_ON_ONCE(atomic_read(&zram->alias_slots));
+#endif
 
 	zs_destroy_pool(zram->mem_pool);
 	vfree(zram->table);
@@ -2034,6 +2051,16 @@ static void zram_free_page(struct zram *zram, size_t index)
 	if (!handle)
 		return;
 
+#ifdef CONFIG_ZRAM_CHARON_SDDC_ALIAS_FIXTURE
+	if (zram_sddc_is_alias(zram, index)) {
+		unsigned int bit = BIT(index - 1);
+		unsigned int previous = atomic_fetch_andnot(bit, &zram->alias_slots);
+
+		/* The surviving slot still owns the immutable zsmalloc handle. */
+		if (previous & ~bit)
+			goto out;
+	}
+#endif
 	zs_free(zram->mem_pool, handle);
 
 	atomic64_sub(zram_get_obj_size(zram, index),
@@ -3302,7 +3329,8 @@ static ssize_t recompress_store(struct device *dev,
 		    !zram_test_flag(zram, index, ZRAM_HUGE))
 			goto next;
 
-		if (zram_test_flag(zram, index, ZRAM_WB) ||
+		if (zram_sddc_is_alias(zram, index) ||
+		    zram_test_flag(zram, index, ZRAM_WB) ||
 		    zram_test_flag(zram, index, ZRAM_UNDER_WB) ||
 		    zram_test_flag(zram, index, ZRAM_SAME) ||
 		    zram_test_flag(zram, index, ZRAM_INCOMPRESSIBLE))
@@ -3767,7 +3795,132 @@ static ssize_t charon_meta_stat_show(struct device *dev,
 static DEVICE_ATTR_RO(charon_meta_stat);
 #endif
 
+#ifdef CONFIG_ZRAM_CHARON_SDDC_ALIAS_FIXTURE
+/* This image cannot contain Swap; the opt-in controls only disposable zram1. */
+static bool charon_alias_enabled __ro_after_init;
+
+static int __init charon_alias_setup(char *str)
+{
+	return str ? kstrtobool(str, &charon_alias_enabled) : -EINVAL;
+}
+early_param("charon_sddc_alias_test", charon_alias_setup);
+
+static int zram_sddc_alias_run(struct zram *zram, struct page *left,
+			       struct page *right)
+{
+	unsigned long base_handle, replaced;
+	unsigned int base_size, dropped;
+	void *a, *b;
+	int ret = -EINVAL;
+
+	lockdep_assert_held_write(&zram->init_lock);
+	if (!zram->sddc_shadow || zram->disksize != 16 * SZ_1M ||
+	    atomic_read(&zram->alias_slots))
+		return -EINVAL;
+#ifdef CONFIG_ZRAM_WRITEBACK
+	if (zram->backing_dev)
+		return -EINVAL;
+#endif
+	zram_slot_lock(zram, 1);
+	if (!zram_slot_trylock(zram, 2)) {
+		zram_slot_unlock(zram, 1);
+		return -EAGAIN;
+	}
+
+	/* Both locks cover all reads, the exact comparison, and publication. */
+	if (!zram_shadow_eligible(zram, 1) || !zram_shadow_eligible(zram, 2) ||
+	    zram_test_flag(zram, 1, ZRAM_INCOMPRESSIBLE) ||
+	    zram_test_flag(zram, 2, ZRAM_INCOMPRESSIBLE))
+		goto out;
+	base_handle = zram_get_handle(zram, 1);
+	replaced = zram_get_handle(zram, 2);
+	base_size = zram_get_obj_size(zram, 1);
+	dropped = zram_get_obj_size(zram, 2);
+	if (!base_size || !dropped || base_handle == replaced)
+		goto out;
+	ret = zram_read_from_zspool(zram, left, 1);
+	if (!ret)
+		ret = zram_read_from_zspool(zram, right, 2);
+	if (ret)
+		goto out;
+	a = kmap_local_page(left);
+	b = kmap_local_page(right);
+	ret = memcmp(a, b, PAGE_SIZE) ? -ENODATA : 0;
+	kunmap_local(b);
+	kunmap_local(a);
+	if (ret)
+		goto out;
+
+	zram_shadow_invalidate(zram, 1);
+	zram_shadow_invalidate(zram, 2);
+	zram_clear_flag(zram, 1, ZRAM_IDLE);
+	zram_clear_flag(zram, 2, ZRAM_IDLE);
+	zram_set_handle(zram, 2, base_handle);
+	zram_set_obj_size(zram, 2, base_size);
+	zram_set_priority(zram, 2, zram_get_priority(zram, 1));
+	atomic_set(&zram->alias_slots, BIT(0) | BIT(1));
+	zs_free(zram->mem_pool, replaced);
+	atomic64_sub(dropped, &zram->stats.compr_data_size);
+out:
+	zram_slot_unlock(zram, 2);
+	zram_slot_unlock(zram, 1);
+	return ret;
+}
+
+static ssize_t charon_sddc_alias_fixture_store(struct device *dev,
+					       struct device_attribute *attr,
+					       const char *buf, size_t len)
+{
+	struct zram *zram = dev_to_zram(dev);
+	struct gendisk *disk = zram->disk;
+	struct page *left, *right;
+	int ret = -ENOMEM;
+
+	if (!charon_alias_enabled || strcmp(disk->disk_name, "zram1"))
+		return -EOPNOTSUPP;
+	if (!sysfs_streq(buf, "1"))
+		return -EINVAL;
+	left = alloc_page(GFP_NOIO);
+	right = alloc_page(GFP_NOIO);
+	if (!left || !right)
+		goto free;
+
+	mutex_lock(&disk->open_mutex);
+	if (disk_openers(disk) || zram->claim) {
+		mutex_unlock(&disk->open_mutex);
+		ret = -EBUSY;
+		goto free;
+	}
+	zram->claim = true;
+	mutex_unlock(&disk->open_mutex);
+
+	ret = sync_blockdev(disk->part0);
+	if (!ret) {
+		down_write(&zram->init_lock);
+		ret = zram_sddc_alias_run(zram, left, right);
+		up_write(&zram->init_lock);
+	}
+	mutex_lock(&disk->open_mutex);
+	zram->claim = false;
+	mutex_unlock(&disk->open_mutex);
+free:
+	if (right) {
+		clear_highpage(right);
+		__free_page(right);
+	}
+	if (left) {
+		clear_highpage(left);
+		__free_page(left);
+	}
+	return ret ? ret : len;
+}
+static DEVICE_ATTR_WO(charon_sddc_alias_fixture);
+#endif
+
 static struct attribute *zram_disk_attrs[] = {
+#ifdef CONFIG_ZRAM_CHARON_SDDC_ALIAS_FIXTURE
+	&dev_attr_charon_sddc_alias_fixture.attr,
+#endif
 	&dev_attr_disksize.attr,
 	&dev_attr_initstate.attr,
 	&dev_attr_reset.attr,

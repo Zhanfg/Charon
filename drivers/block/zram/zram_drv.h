@@ -114,6 +114,10 @@ struct zram_sddc_shadow;
 struct zram {
 	struct zram_table_entry *table;
 	struct zs_pool *mem_pool;
+#ifdef CONFIG_ZRAM_CHARON_SDDC_ALIAS_FIXTURE
+	/* Scratch slots 1 and 2; lifetime survives stopping the observer. */
+	atomic_t alias_slots;
+#endif
 #ifdef CONFIG_ZRAM_CHARON_SDDC_SHADOW
 	struct zram_sddc_shadow *sddc_shadow;
 	bool sddc_shadow_requested;

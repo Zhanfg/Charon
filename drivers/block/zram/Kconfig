@@ -158,3 +158,13 @@ config ZRAM_CHARON_SWAP_OWNER
 	  to an exact live non-root cgroup v2 memory CSS. Requires per-device
 	  shadow opt-in. No identity or page data is exposed; this does not tag
 	  slots, share storage, or modify any compressor or protected layout.
+
+config ZRAM_CHARON_SDDC_ALIAS_FIXTURE
+	bool "Charon disposable ZRAM two-slot Alias fixture"
+	depends on ZRAM=y && ZRAM_CHARON_SDDC_SHADOW && !SWAP
+	default n
+	help
+	  Exercise two references to one real compressed slot allocation.
+	  Requires charon_sddc_alias_test=1 and a closed 16 MiB zram1 with no
+	  backing device. Only build in a disposable guest without Swap.
+	  Does not implement Delta, cross-application sharing or a compressor.
