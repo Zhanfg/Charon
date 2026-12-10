@@ -858,6 +858,19 @@ static int bd_numbers(unsigned long long *blocks, unsigned long long *reads,
 		? 0 : -1;
 }
 
+static void pack_overflow_page(unsigned char *page, unsigned int slot)
+{
+	uint32_t x = UINT32_C(0x9e3779b9) ^ (slot + 1);
+
+	/* Both pages compress, but the two payloads will not fit one block. */
+	for (size_t i = 0; i < PAGE_BYTES; ++i) {
+		x ^= x << 13;
+		x ^= x >> 17;
+		x ^= x << 5;
+		page[i] = i % 16 < 10 ? (unsigned char)(i / 128) : (unsigned char)x;
+	}
+}
+
 static int encrypted_writeback_smoke(dev_t expected)
 {
 	static unsigned char wanted[PAGE_BYTES] __attribute__((aligned(PAGE_BYTES)));
@@ -1026,7 +1039,33 @@ static int encrypted_writeback_smoke(dev_t expected)
 		if (ioctl(fd, BLKDISCARD, range))
 			goto done;
 	}
+	stage = "packed-overflow-fill";
 	for (unsigned int slot = 1; slot <= 2; ++slot) {
+		pack_overflow_page(wanted, slot);
+		if (pwrite(fd, wanted, PAGE_BYTES, slot * PAGE_BYTES) != PAGE_BYTES)
+			goto done;
+	}
+	stage = "packed-overflow-close";
+	{
+		int closed = close(fd);
+
+		fd = -1;
+		if (closed)
+			goto done;
+	}
+	stage = "packed-overflow-refusal";
+	if (!attr_write("charon_pack_fixture", "1") || errno != ENOSPC ||
+	    bd_numbers(&blocks, &reads, &writes) || blocks || reads != 4 || writes != 3)
+		goto done;
+	fd = open(node, O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_DIRECT);
+	if (fd < 0 || fstat(fd, &st) || !S_ISBLK(st.st_mode) || st.st_rdev != expected)
+		goto done;
+	stage = "packed-overflow-preserved";
+	for (unsigned int slot = 1; slot <= 2; ++slot) {
+		pack_overflow_page(wanted, slot);
+		if (pread(fd, actual, PAGE_BYTES, slot * PAGE_BYTES) != PAGE_BYTES ||
+		    memcmp(actual, wanted, PAGE_BYTES))
+			goto done;
 		recompress_page(wanted, 4 * slot - 2);
 		if (pwrite(fd, wanted, PAGE_BYTES, slot * PAGE_BYTES) != PAGE_BYTES)
 			goto done;
@@ -1113,6 +1152,7 @@ done:
 	puts("CHARON_MIXED_WRITEBACK_PASS framed=1 raw=1 reads=3 writes=2");
 	puts("CHARON_SECOND_CODEC_WRITEBACK_PASS priority=1 reads=4 writes=3");
 	puts("CHARON_PACKED_WRITEBACK_PASS slots=2 physical_writes=1 exact_readback=1 final_release=1");
+	puts("CHARON_PACKED_OVERFLOW_PASS resident_slots=2 extra_writes=0 exact_readback=1");
 	return 0;
 }
 
