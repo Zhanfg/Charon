@@ -1072,6 +1072,78 @@ static int packed_pair_comparison(dev_t expected)
 	return 0;
 }
 
+static int failed_read_count(unsigned long long *count)
+{
+	char stat[128];
+
+	if (attr_read("io_stat", stat, sizeof(stat)))
+		return -1;
+	return sscanf(stat, "%llu", count) == 1 ? 0 : -1;
+}
+
+/* Only the disposable mapper created by the isolated guest is writable here. */
+static int packed_corruption_smoke(int mapper, dev_t mapper_id, dev_t expected)
+{
+	unsigned char saved[PAGE_BYTES] __attribute__((aligned(PAGE_BYTES)));
+	unsigned char damaged[PAGE_BYTES] __attribute__((aligned(PAGE_BYTES)));
+	unsigned char io[PAGE_BYTES] __attribute__((aligned(PAGE_BYTES)));
+	unsigned char sentinel[PAGE_BYTES];
+	unsigned long long blocks, reads, writes, before_fail, after_fail;
+	struct stat st;
+	int closed, rejected = 0;
+	uint64_t range[2] = { PAGE_BYTES, 2 * PAGE_BYTES };
+
+	if (!isolated_guest() || swap_active || fd < 0 ||
+	    fstat(mapper, &st) || !S_ISBLK(st.st_mode) || st.st_rdev != mapper_id ||
+	    failed_read_count(&before_fail))
+		return -1;
+	for (unsigned int slot = 1; slot <= 2; ++slot) {
+		recompress_page(io, slot * 4 - 2);
+		if (pwrite(fd, io, PAGE_BYTES, slot * PAGE_BYTES) != PAGE_BYTES)
+			return -1;
+	}
+	closed = close(fd);
+	fd = -1;
+	if (closed || attr_write("charon_pack_fixture", "1") ||
+	    bd_numbers(&blocks, &reads, &writes) || blocks != 1 ||
+	    pread(mapper, saved, PAGE_BYTES, PAGE_BYTES) != PAGE_BYTES ||
+	    memcmp(saved, "ZWP1\2\0\0\0", 8))
+		return -1;
+	fd = open(node, O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_DIRECT);
+	if (fd < 0 || fstat(fd, &st) || !S_ISBLK(st.st_mode) || st.st_rdev != expected)
+		return -1;
+	memcpy(damaged, saved, sizeof(damaged));
+	damaged[PAGE_BYTES - 1] ^= 1; /* Alter only the stored CRC, not compressed data. */
+	memset(sentinel, 0x73, sizeof(sentinel));
+	if (pwrite(mapper, damaged, PAGE_BYTES, PAGE_BYTES) == PAGE_BYTES &&
+	    pread(mapper, io, PAGE_BYTES, PAGE_BYTES) == PAGE_BYTES &&
+	    !memcmp(damaged, io, PAGE_BYTES)) {
+		for (unsigned int slot = 1; slot <= 2; ++slot) {
+			int err;
+
+			memcpy(io, sentinel, PAGE_BYTES);
+			ssize_t result = pread(fd, io, PAGE_BYTES, slot * PAGE_BYTES);
+			err = errno;
+			if (result == -1 && (err == EILSEQ || err == EIO) &&
+			    !memcmp(io, sentinel, PAGE_BYTES))
+				rejected++;
+		}
+	}
+	/* Always put back the verified original frame before returning. */
+	if (pwrite(mapper, saved, PAGE_BYTES, PAGE_BYTES) != PAGE_BYTES ||
+	    rejected != 2 || failed_read_count(&after_fail) || after_fail != before_fail + 2)
+		return -1;
+	for (unsigned int slot = 1; slot <= 2; ++slot) {
+		recompress_page(damaged, slot * 4 - 2);
+		if (pread(fd, io, PAGE_BYTES, slot * PAGE_BYTES) != PAGE_BYTES ||
+		    memcmp(damaged, io, PAGE_BYTES))
+			return -1;
+	}
+	if (ioctl(fd, BLKDISCARD, range) || bd_numbers(&blocks, &reads, &writes) || blocks)
+		return -1;
+	return 0;
+}
+
 static int encrypted_writeback_smoke(dev_t expected)
 {
 	static unsigned char wanted[PAGE_BYTES] __attribute__((aligned(PAGE_BYTES)));
@@ -1150,7 +1222,7 @@ static int encrypted_writeback_smoke(dev_t expected)
 	    bd_numbers(&blocks, &reads, &writes) || blocks != 1 || reads != 1 || writes != 1)
 		goto done;
 	stage = "frame-device-open";
-	mapped = open(WB_DM_NODE, O_RDONLY | O_DIRECT | O_NOFOLLOW | O_CLOEXEC);
+	mapped = open(WB_DM_NODE, O_RDWR | O_DIRECT | O_NOFOLLOW | O_CLOEXEC);
 	if (mapped < 0)
 		goto done;
 	stage = "frame-device-read";
@@ -1344,6 +1416,9 @@ static int encrypted_writeback_smoke(dev_t expected)
 	stage = "packed-matched-comparison";
 	if (packed_pair_comparison(expected))
 		goto done;
+	stage = "packed-corruption";
+	if (packed_corruption_smoke(mapped, (dev_t)m.io.dev, expected))
+		goto done;
 	rc = 0;
 done:
 	saved_errno = errno;
@@ -1385,6 +1460,7 @@ done:
 	puts("CHARON_PACKED_BIO_ERROR_PASS consumed=1 reserved_blocks=0 exact_readback=1 retry=1");
 	printf("CHARON_PACKED_PEER_PASS exact_reads=%u physical_writes=1 retained_and_freed=1\n",
 	       (unsigned int)PACK_PEER_READS);
+	puts("CHARON_PACKED_CORRUPTION_PASS rejected_reads=2 healthy_reads=2 final_release=1");
 	return 0;
 }
 
