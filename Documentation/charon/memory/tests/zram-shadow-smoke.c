@@ -916,6 +916,61 @@ out:
 #undef FAIL_DISK
 }
 
+enum { PACK_PEER_READS = 64 };
+
+struct packed_peer_io {
+	pthread_barrier_t start;
+	unsigned int reads;
+	int failed;
+};
+
+/* The peer stays packed throughout; only slot 1 is replaced by the writer. */
+static void *packed_peer_reader(void *opaque)
+{
+	struct packed_peer_io *io = opaque;
+	unsigned char wanted[PAGE_BYTES] __attribute__((aligned(PAGE_BYTES)));
+	unsigned char actual[PAGE_BYTES] __attribute__((aligned(PAGE_BYTES)));
+	int started = pthread_barrier_wait(&io->start);
+
+	if (started != 0 && started != PTHREAD_BARRIER_SERIAL_THREAD) {
+		io->failed = 1;
+		return NULL;
+	}
+	recompress_page(wanted, 6);
+	for (unsigned int i = 0; i < PACK_PEER_READS; ++i) {
+		if (pread(fd, actual, PAGE_BYTES, 2 * PAGE_BYTES) != PAGE_BYTES ||
+		    memcmp(wanted, actual, PAGE_BYTES)) {
+			io->failed = 1;
+			break;
+		}
+		io->reads++;
+	}
+	return NULL;
+}
+
+static int packed_peer_overwrite(const unsigned char *replacement)
+{
+	struct packed_peer_io io = { 0 };
+	pthread_t reader;
+	int started, rc = -1;
+
+	if (pthread_barrier_init(&io.start, NULL, 2))
+		return -1;
+	if (pthread_create(&reader, NULL, packed_peer_reader, &io))
+		goto done;
+	started = pthread_barrier_wait(&io.start);
+	if (started == 0 || started == PTHREAD_BARRIER_SERIAL_THREAD)
+		rc = pwrite(fd, replacement, PAGE_BYTES, PAGE_BYTES) == PAGE_BYTES ? 0 : -1;
+	if (pthread_join(reader, NULL))
+		abort(); /* Never let a worker outlive its stack-owned test state. */
+	if (io.failed || io.reads != PACK_PEER_READS)
+		rc = -1;
+done:
+	if (pthread_barrier_destroy(&io.start))
+		rc = -1;
+	return rc;
+}
+
 static int encrypted_writeback_smoke(dev_t expected)
 {
 	static unsigned char wanted[PAGE_BYTES] __attribute__((aligned(PAGE_BYTES)));
@@ -1167,10 +1222,13 @@ static int encrypted_writeback_smoke(dev_t expected)
 		    memcmp(actual, wanted, PAGE_BYTES))
 			goto done;
 	}
-	stage = "packed-partial-release";
+	stage = "packed-concurrent-peer-partial-release";
 	recompress_page(wanted, 17);
-	if (pwrite(fd, wanted, PAGE_BYTES, PAGE_BYTES) != PAGE_BYTES ||
-	    bd_numbers(&blocks, &reads, &writes) || blocks != 1 || reads != 6 || writes != 4)
+	if (packed_peer_overwrite(wanted) ||
+	    bd_numbers(&blocks, &reads, &writes) || blocks != 1 ||
+	    reads != 6 + PACK_PEER_READS || writes != 4 ||
+	    pread(fd, actual, PAGE_BYTES, PAGE_BYTES) != PAGE_BYTES ||
+	    memcmp(actual, wanted, PAGE_BYTES))
 		goto done;
 	recompress_page(wanted, 6);
 	if (pread(fd, actual, PAGE_BYTES, 2 * PAGE_BYTES) != PAGE_BYTES ||
@@ -1179,7 +1237,8 @@ static int encrypted_writeback_smoke(dev_t expected)
 	stage = "packed-final-release";
 	recompress_page(wanted, 18);
 	if (pwrite(fd, wanted, PAGE_BYTES, 2 * PAGE_BYTES) != PAGE_BYTES ||
-	    bd_numbers(&blocks, &reads, &writes) || blocks || reads != 7 || writes != 4)
+	    bd_numbers(&blocks, &reads, &writes) || blocks ||
+	    reads != 7 + PACK_PEER_READS || writes != 4)
 		goto done;
 	rc = 0;
 done:
@@ -1220,6 +1279,8 @@ done:
 	puts("CHARON_PACKED_WRITEBACK_PASS slots=2 physical_writes=1 exact_readback=1 final_release=1");
 	puts("CHARON_PACKED_OVERFLOW_PASS resident_slots=2 extra_writes=0 exact_readback=1");
 	puts("CHARON_PACKED_BIO_ERROR_PASS consumed=1 reserved_blocks=0 exact_readback=1 retry=1");
+	printf("CHARON_PACKED_PEER_PASS exact_reads=%u physical_writes=1 retained_and_freed=1\n",
+	       (unsigned int)PACK_PEER_READS);
 	return 0;
 }
 
