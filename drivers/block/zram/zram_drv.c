@@ -4074,10 +4074,11 @@ static int zram_sddc_delta_run(struct zram *zram)
 	struct charon_sddc_record *record = NULL;
 	struct page *page;
 	u8 *work, *left, *right, *payload, *scratch, *frame, *expected;
-	unsigned int compressed = PAGE_SIZE, used, base_len;
+	unsigned int compressed = 2 * PAGE_SIZE, used, base_len;
 	u64 base_generation;
 	u32 crc;
 	int ret = -ENOMEM;
+	const char *stage = "alloc";
 
 	lockdep_assert_held_write(&zram->init_lock);
 	if (!zram->sddc_shadow || zram->sddc_delta ||
@@ -4093,10 +4094,12 @@ static int zram_sddc_delta_run(struct zram *zram)
 	charon_sddc_pool_init(&d->pool, PAGE_SIZE * 2);
 	charon_sddc_budget_init(&d->budget, PAGE_SIZE);
 	page = alloc_page(GFP_NOIO);
-	work = kvzalloc(6 * PAGE_SIZE, GFP_NOIO);
+	/* LZ4KD checks its worst-case bound before it tries to encode. */
+	work = kvzalloc(7 * PAGE_SIZE, GFP_NOIO);
 	d->read_workspace = kmalloc(2 * PAGE_SIZE, GFP_NOIO);
 	if (!page || !work || !d->read_workspace)
 		goto free;
+	stage = "alloc_codec";
 	d->tfm = crypto_alloc_comp("lz4kd-generic", 0, 0);
 	if (IS_ERR(d->tfm)) {
 		ret = PTR_ERR(d->tfm);
@@ -4106,49 +4109,60 @@ static int zram_sddc_delta_run(struct zram *zram)
 	left = work;
 	right = left + PAGE_SIZE;
 	payload = right + PAGE_SIZE;
-	scratch = payload + PAGE_SIZE;
+	scratch = payload + 2 * PAGE_SIZE;
 	frame = scratch + PAGE_SIZE;
 	expected = frame + PAGE_SIZE;
+	stage = "snapshot";
 	ret = zram_delta_snapshot(zram, 1, page, left, &snap[0]);
 	if (!ret)
 		ret = zram_delta_snapshot(zram, ZRAM_DELTA_SLOT, page, right, &snap[1]);
 	if (ret)
 		goto free;
+	stage = "same_page";
 	if (!memcmp(left, right, PAGE_SIZE)) {
 		ret = -ENODATA;
 		goto free;
 	}
+	stage = "base_compress";
 	ret = crypto_comp_compress(d->tfm, left, PAGE_SIZE, payload, &compressed);
 	if (ret)
 		goto free;
+	stage = "base_admit";
 	ret = charon_sddc_lz4kd_admit(&d->pool, d->tfm, ZRAM_DELTA_DOMAIN, 1,
 				     left, payload, compressed, scratch, &base);
 	if (ret)
 		goto free;
 	charon_sddc_base_payload(base, &base_len, &crc, &base_generation);
+	stage = "encode";
 	ret = charon_sddc_lz4kd_try(d->tfm, left, right, scratch, frame,
 				   PAGE_SIZE, snap[1].size, 128, 32, &used);
 	if (ret)
 		goto free;
 	d->slot.domain = ZRAM_DELTA_DOMAIN;
 	d->slot.generation = snap[1].generation;
+	stage = "record_create";
 	ret = charon_sddc_record_new(&d->budget, base, base_generation,
 				     d->slot.domain, d->slot.generation,
 				     frame, used, &record);
 	if (ret)
 		goto free;
+	stage = "record_budget";
 	if (atomic_long_read(&d->budget.bytes) >= snap[1].size) {
 		ret = -ENOSPC;
 		goto free;
 	}
+	stage = "reconstruct";
 	ret = charon_sddc_record_read(record, d->tfm, d->read_workspace,
 				      scratch, expected);
 	if (ret || memcmp(expected, right, PAGE_SIZE)) {
 		ret = -EIO;
 		goto free;
 	}
+	stage = "publish";
 	ret = zram_delta_publish(zram, d, record, snap, used);
 free:
+	if (ret && ret != -ENODATA)
+		pr_info("scratch Delta rejected: stage=%s error=%d\n", stage, ret);
 	charon_sddc_record_put(record);
 	charon_sddc_base_put(base);
 	if (ret)
@@ -4158,7 +4172,7 @@ free:
 		__free_page(page);
 	}
 	if (work)
-		kvfree_sensitive(work, 6 * PAGE_SIZE);
+		kvfree_sensitive(work, 7 * PAGE_SIZE);
 	return ret;
 }
 
