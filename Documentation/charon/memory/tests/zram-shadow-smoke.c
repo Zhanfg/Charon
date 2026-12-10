@@ -1096,7 +1096,15 @@ static int packed_aligned_batch_read(dev_t expected)
 	if (fd < 0 || fstat(fd, &st) || !S_ISBLK(st.st_mode) || st.st_rdev != expected ||
 	    pread(fd, got, sizeof(got), PAGE_BYTES) != sizeof(got) ||
 	    memcmp(got, want, sizeof(want)) || bd_numbers(&blocks, &reads, &writes) ||
-	    blocks != 1 || reads != before_reads + 1 || writes != before_writes + 1 ||
+	    blocks != 1 || reads != before_reads + 1 || writes != before_writes + 1)
+		return -1;
+
+	/* After replacement, an aligned read must fall back for mixed slots. */
+	recompress_page(want[0], 17);
+	if (pwrite(fd, want[0], PAGE_BYTES, PAGE_BYTES) != PAGE_BYTES ||
+	    pread(fd, got, sizeof(got), PAGE_BYTES) != sizeof(got) ||
+	    memcmp(got, want, sizeof(want)) || bd_numbers(&blocks, &reads, &writes) ||
+	    blocks != 1 || reads != before_reads + 2 || writes != before_writes + 1 ||
 	    ioctl(fd, BLKDISCARD, range) || bd_numbers(&blocks, &reads, &writes) || blocks)
 		return -1;
 	return 0;
@@ -1118,9 +1126,10 @@ static int packed_corruption_smoke(int mapper, dev_t mapper_id, dev_t expected)
 	unsigned char damaged[PAGE_BYTES] __attribute__((aligned(PAGE_BYTES)));
 	unsigned char io[PAGE_BYTES] __attribute__((aligned(PAGE_BYTES)));
 	unsigned char sentinel[PAGE_BYTES];
-	unsigned long long blocks, reads, writes, before_fail, after_fail;
+	unsigned char pair[2][PAGE_BYTES] __attribute__((aligned(PAGE_BYTES)));
+	unsigned long long blocks, reads, writes, before_fail, after_fail, before_reads;
 	struct stat st;
-	int closed, rejected = 0;
+	int closed, rejected = 0, batch_rejected = 0;
 	uint64_t range[2] = { PAGE_BYTES, 2 * PAGE_BYTES };
 
 	if (!isolated_guest() || swap_active || fd < 0 ||
@@ -1135,7 +1144,7 @@ static int packed_corruption_smoke(int mapper, dev_t mapper_id, dev_t expected)
 	closed = close(fd);
 	fd = -1;
 	if (closed || attr_write("charon_pack_fixture", "1") ||
-	    bd_numbers(&blocks, &reads, &writes) || blocks != 1 ||
+	    bd_numbers(&blocks, &before_reads, &writes) || blocks != 1 ||
 	    pread(mapper, saved, PAGE_BYTES, PAGE_BYTES) != PAGE_BYTES ||
 	    memcmp(saved, "ZWP1\2\0\0\0", 8))
 		return -1;
@@ -1148,6 +1157,18 @@ static int packed_corruption_smoke(int mapper, dev_t mapper_id, dev_t expected)
 	if (pwrite(mapper, damaged, PAGE_BYTES, PAGE_BYTES) == PAGE_BYTES &&
 	    pread(mapper, io, PAGE_BYTES, PAGE_BYTES) == PAGE_BYTES &&
 	    !memcmp(damaged, io, PAGE_BYTES)) {
+		ssize_t result;
+		int err;
+
+		memset(pair, 0x73, sizeof(pair));
+		result = pread(fd, pair, sizeof(pair), PAGE_BYTES);
+		err = errno;
+		if (result == -1 && (err == EILSEQ || err == EIO) &&
+		    !memcmp(pair[0], sentinel, PAGE_BYTES) && !memcmp(pair[1], sentinel, PAGE_BYTES) &&
+		    !bd_numbers(&blocks, &reads, &writes) && blocks == 1 &&
+		    reads == before_reads + 1 && !failed_read_count(&after_fail) &&
+		    after_fail == before_fail + 2)
+			batch_rejected = 1;
 		for (unsigned int slot = 1; slot <= 2; ++slot) {
 			int err;
 
@@ -1161,12 +1182,16 @@ static int packed_corruption_smoke(int mapper, dev_t mapper_id, dev_t expected)
 	}
 	/* Always put back the verified original frame before returning. */
 	if (pwrite(mapper, saved, PAGE_BYTES, PAGE_BYTES) != PAGE_BYTES ||
-	    rejected != 2 || failed_read_count(&after_fail) || after_fail != before_fail + 2)
+	    !batch_rejected || rejected != 2 ||
+	    failed_read_count(&after_fail) || after_fail != before_fail + 4 ||
+	    pread(fd, pair, sizeof(pair), PAGE_BYTES) != sizeof(pair) ||
+	    bd_numbers(&blocks, &reads, &writes) || blocks != 1 || reads != before_reads + 4)
 		return -1;
 	for (unsigned int slot = 1; slot <= 2; ++slot) {
 		recompress_page(damaged, slot * 4 - 2);
 		if (pread(fd, io, PAGE_BYTES, slot * PAGE_BYTES) != PAGE_BYTES ||
-		    memcmp(damaged, io, PAGE_BYTES))
+		    memcmp(damaged, io, PAGE_BYTES) ||
+		    memcmp(damaged, pair[slot - 1], PAGE_BYTES))
 			return -1;
 	}
 	if (ioctl(fd, BLKDISCARD, range) || bd_numbers(&blocks, &reads, &writes) || blocks)
@@ -1495,6 +1520,7 @@ done:
 	       (unsigned int)PACK_PEER_READS);
 	puts("CHARON_PACKED_CORRUPTION_PASS rejected_reads=2 healthy_reads=2 final_release=1");
 	puts("CHARON_PACKED_BATCH_READ_PASS pages=2 backing_reads=1 exact_readback=1 final_release=1");
+	puts("CHARON_PACKED_BATCH_CONTROLS_PASS mixed_fallback=1 corrupted_batch=1 recovered_batch=1");
 	return 0;
 }
 
