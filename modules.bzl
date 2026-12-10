@@ -99,6 +99,16 @@ _ARM64_GKI_MODULES_LIST = [
     "drivers/char/hw_random/cctrng.ko",
     "drivers/misc/open-dice.ko",
     "drivers/ptp/ptp_kvm.ko",
+    "fs/ntfs3/ntfs3.ko",
+    "net/ipv4/tcp_brutal.ko",
+    "net/ipv6/netfilter/ip6table_nat.ko",
+    "net/netfilter/ipset/ip_set.ko",
+    "net/netfilter/ipset/ip_set_hash_ip.ko",
+    "net/netfilter/ipset/ip_set_hash_net.ko",
+    "net/netfilter/xt_set.ko",
+    "net/sched/sch_cake.ko",
+    "net/sched/sch_fq_pie.ko",
+    "net/sched/sch_pie.ko",
 ]
 # LINT.ThenChange(android/abi_gki_protected_exports_aarch64)
 
