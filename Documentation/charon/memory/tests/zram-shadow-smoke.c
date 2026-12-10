@@ -3,6 +3,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <inttypes.h>
 #include <linux/dm-ioctl.h>
 #include <linux/fs.h>
 #include <sys/random.h>
@@ -971,6 +972,106 @@ done:
 	return rc;
 }
 
+enum { PACK_COMPARE_SAMPLES = 128 };
+
+static int packed_now_ns(uint64_t *ns)
+{
+	struct timespec ts;
+
+	if (clock_gettime(CLOCK_MONOTONIC, &ts))
+		return -1;
+	*ns = (uint64_t)ts.tv_sec * UINT64_C(1000000000) + (uint64_t)ts.tv_nsec;
+	return 0;
+}
+
+static int cmp_ns(const void *a, const void *b)
+{
+	uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+
+	return (x > y) - (x < y);
+}
+
+static uint64_t pack_percentile(const uint64_t *samples, unsigned int pct)
+{
+	return samples[(PACK_COMPARE_SAMPLES * pct + 99) / 100 - 1];
+}
+
+/* Same two compressible pages, same encrypted RAM path; ABBA blocks of four. */
+static int packed_pair_comparison(dev_t expected)
+{
+	unsigned char want[2][PAGE_BYTES] __attribute__((aligned(PAGE_BYTES)));
+	unsigned char got[2][PAGE_BYTES] __attribute__((aligned(PAGE_BYTES)));
+	uint64_t program[2][PACK_COMPARE_SAMPLES], readback[2][PACK_COMPARE_SAMPLES];
+	unsigned int seen[2] = { 0 };
+	unsigned long long base_blocks, base_reads, base_writes, blocks, reads, writes;
+	struct stat st;
+
+	recompress_page(want[0], 2);
+	recompress_page(want[1], 6);
+	for (unsigned int i = 0; i < 2 * PACK_COMPARE_SAMPLES; ++i) {
+		unsigned int packed = (i % 4 == 1 || i % 4 == 2);
+		unsigned int sample = seen[packed]++;
+		const unsigned long long entries = packed ? 1 : 2;
+		uint64_t start, stop;
+		int closed;
+
+		if (fd < 0 || bd_numbers(&base_blocks, &base_reads, &base_writes) || base_blocks)
+			return -1;
+		for (unsigned int slot = 0; slot < 2; ++slot)
+			if (pwrite(fd, want[slot], PAGE_BYTES, (slot + 1) * PAGE_BYTES) != PAGE_BYTES)
+				return -1;
+		closed = close(fd);
+		fd = -1;
+		if (closed || packed_now_ns(&start))
+			return -1;
+		if (packed) {
+			if (attr_write("charon_pack_fixture", "1"))
+				return -1;
+		} else if (attr_write("writeback", "page_index=1") ||
+			   attr_write("writeback", "page_index=2")) {
+			return -1;
+		}
+		if (packed_now_ns(&stop) || stop <= start ||
+		    bd_numbers(&blocks, &reads, &writes) || blocks != entries ||
+		    reads != base_reads || writes != base_writes + entries)
+			return -1;
+		program[packed][sample] = stop - start;
+		fd = open(node, O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_DIRECT);
+		if (fd < 0 || fstat(fd, &st) || !S_ISBLK(st.st_mode) || st.st_rdev != expected ||
+		    packed_now_ns(&start))
+			return -1;
+		for (unsigned int slot = 0; slot < 2; ++slot)
+			if (pread(fd, got[slot], PAGE_BYTES, (slot + 1) * PAGE_BYTES) != PAGE_BYTES)
+				return -1;
+		if (packed_now_ns(&stop) || stop <= start || memcmp(got, want, sizeof(want)) ||
+		    bd_numbers(&blocks, &reads, &writes) || blocks != entries ||
+		    reads != base_reads + 2 || writes != base_writes + entries)
+			return -1;
+		readback[packed][sample] = stop - start;
+		{
+			uint64_t range[2] = { PAGE_BYTES, 2 * PAGE_BYTES };
+
+			if (ioctl(fd, BLKDISCARD, range) || bd_numbers(&blocks, &reads, &writes) ||
+			    blocks || reads != base_reads + 2 || writes != base_writes + entries)
+				return -1;
+		}
+	}
+	for (unsigned int p = 0; p < 2; ++p) {
+		if (seen[p] != PACK_COMPARE_SAMPLES)
+			return -1;
+		qsort(program[p], seen[p], sizeof(uint64_t), cmp_ns);
+		qsort(readback[p], seen[p], sizeof(uint64_t), cmp_ns);
+		printf("CHARON_PACKED_COMPARE_PASS mode=%s pairs=%u writes_per_pair=%u reads_per_pair=2 "
+		       "write_p50_ns=%" PRIu64 " write_p95_ns=%" PRIu64 " write_p99_ns=%" PRIu64 " "
+		       "read_p50_ns=%" PRIu64 " read_p95_ns=%" PRIu64 " read_p99_ns=%" PRIu64 "\n",
+		       p ? "packed" : "single", seen[p], p ? 1 : 2,
+		       pack_percentile(program[p], 50), pack_percentile(program[p], 95),
+		       pack_percentile(program[p], 99), pack_percentile(readback[p], 50),
+		       pack_percentile(readback[p], 95), pack_percentile(readback[p], 99));
+	}
+	return 0;
+}
+
 static int encrypted_writeback_smoke(dev_t expected)
 {
 	static unsigned char wanted[PAGE_BYTES] __attribute__((aligned(PAGE_BYTES)));
@@ -1239,6 +1340,9 @@ static int encrypted_writeback_smoke(dev_t expected)
 	if (pwrite(fd, wanted, PAGE_BYTES, 2 * PAGE_BYTES) != PAGE_BYTES ||
 	    bd_numbers(&blocks, &reads, &writes) || blocks ||
 	    reads != 7 + PACK_PEER_READS || writes != 4)
+		goto done;
+	stage = "packed-matched-comparison";
+	if (packed_pair_comparison(expected))
 		goto done;
 	rc = 0;
 done:
