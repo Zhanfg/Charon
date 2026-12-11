@@ -16,6 +16,9 @@
 #define _ZRAM_DRV_H_
 
 #include <linux/rwsem.h>
+#ifdef CONFIG_ZRAM_CHARON_WB_LIFETIME
+#include <linux/refcount.h>
+#endif
 #include <linux/zsmalloc.h>
 #include <linux/crypto.h>
 
@@ -56,6 +59,9 @@ enum zram_pageflags {
 
 	ZRAM_COMP_PRIORITY_BIT1, /* First bit of comp priority index */
 	ZRAM_COMP_PRIORITY_BIT2, /* Second bit of comp priority index */
+#ifdef CONFIG_ZRAM_CHARON_WB_COMPRESSED
+	ZRAM_WB_PACKED,	/* explicit format; never guessed from stored bytes */
+#endif
 
 	__NR_ZRAM_PAGEFLAGS,
 };
@@ -103,9 +109,22 @@ struct zram_stats {
 #define ZRAM_MAX_COMPS	1U
 #endif
 
+struct zram_sddc_shadow;
+
 struct zram {
 	struct zram_table_entry *table;
 	struct zs_pool *mem_pool;
+#ifdef CONFIG_ZRAM_CHARON_SDDC_ALIAS_FIXTURE
+	/* Scratch slots 1 and 2; lifetime survives stopping the observer. */
+	atomic_t alias_slots;
+#endif
+#ifdef CONFIG_ZRAM_CHARON_SDDC_DELTA_FIXTURE
+	struct zram_sddc_delta_fixture *sddc_delta;
+#endif
+#ifdef CONFIG_ZRAM_CHARON_SDDC_SHADOW
+	struct zram_sddc_shadow *sddc_shadow;
+	bool sddc_shadow_requested;
+#endif
 	struct zcomp *comps[ZRAM_MAX_COMPS];
 	struct gendisk *disk;
 	/* Prevent concurrent execution of device init */
@@ -134,6 +153,12 @@ struct zram {
 	u64 bd_wb_limit;
 	struct block_device *bdev;
 	unsigned long *bitmap;
+#ifdef CONFIG_ZRAM_CHARON_WB_LIFETIME
+	refcount_t *wb_refs;
+#endif
+#ifdef CONFIG_ZRAM_CHARON_WB_COMPRESSED
+	bool wb_compressed;
+#endif
 	unsigned long nr_pages;
 #endif
 #ifdef CONFIG_ZRAM_MEMORY_TRACKING

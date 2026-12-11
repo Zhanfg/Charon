@@ -1268,6 +1268,15 @@ config CRYPTO_LZ4
 
 	  See https://github.com/lz4/lz4 for further information.
 
+config CRYPTO_LZ4KD
+	tristate "LZ4KD compression algorithm (experimental)"
+	depends on ARM64_4K_PAGES
+	select CRYPTO_ALGAPI
+	select LZ4KD_COMPRESS
+	select LZ4KD_DECOMPRESS
+	help
+	  Optional 4 KiB LZ4KD codec. The default ZRAM compressor is unchanged.
+
 config CRYPTO_LZ4HC
 	tristate "LZ4HC"
 	select CRYPTO_ALGAPI
@@ -1278,6 +1287,16 @@ config CRYPTO_LZ4HC
 	  LZ4 high compression mode algorithm
 
 	  See https://github.com/lz4/lz4 for further information.
+
+config CRYPTO_ZSTD_PAGE
+	tristate "Zstandard single-page compression (experimental)"
+	depends on ARM64_4K_PAGES
+	select CRYPTO_ALGAPI
+	select ZSTD_COMPRESS
+	select ZSTD_DECOMPRESS
+	help
+	  Separate opt-in ZSTD profile with page-sized compression parameters.
+	  Preserves standard ZSTD frames and the existing generic provider.
 
 config CRYPTO_ZSTD
 	tristate "Zstd"

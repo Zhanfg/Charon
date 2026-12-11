@@ -96,3 +96,87 @@ config ZRAM_MULTI_COMP
 	  re-compress pages using a potentially slower but more effective
 	  compression algorithm. Note, that IDLE page recompression
 	  requires ZRAM_TRACK_ENTRY_ACTIME.
+
+config ZRAM_CHARON_SDDC_EXPERIMENTAL
+	bool "Charon SDDC experimental frame helpers"
+	depends on ZRAM && ARM64_4K_PAGES
+	select CRC32
+	default n
+	help
+	  Compile isolated, non-exported delta frame helpers for research.
+	  This does not change the ZRAM data path or select a compressor.
+
+config ZRAM_CHARON_WB_LIFETIME
+	bool "Charon writeback block lifetime experiment"
+	depends on ZRAM_CHARON_SDDC_EXPERIMENTAL && ZRAM_WRITEBACK
+	default n
+	help
+	  Pin a backing block across an in-flight read in research builds.
+	  This allocates a bounded refcount array for the backing device. It
+	  does not change the data format or enable compressed writeback.
+
+config ZRAM_CHARON_WB_COMPRESSED
+	bool "Charon encrypted single-object writeback experiment"
+	depends on ZRAM=y && ZRAM_CHARON_WB_LIFETIME && DM_CRYPT=y
+	default n
+	help
+	  Use an explicitly enabled, transient framed representation for suitable
+	  pages on a single-target dm-crypt backing device. Debug research only.
+
+config ZRAM_CHARON_WB_PACK_FIXTURE
+	bool "Charon encrypted RAM-only two-slot CI fixture"
+	depends on ZRAM_CHARON_WB_COMPRESSED && ZRAM_CHARON_SDDC_KUNIT_TEST && ZRAM_CHARON_SDDC_SHADOW && BLK_DEV_RAM=y
+	default n
+	help
+	  Closed-device two-record transaction on a disposable RAM-backed
+	  dm-crypt mapping. Isolated test images only; never normal Swap.
+
+config ZRAM_CHARON_SDDC_KUNIT_TEST
+	bool "Charon SDDC base pool KUnit tests"
+	depends on ZRAM_CHARON_SDDC_EXPERIMENTAL && ZRAM=y && KUNIT=y
+	default n
+	help
+	  Tests for immutable base lifetime, stale generations, domains and
+	  bounded cache admission. Built-in test configuration only.
+
+config ZRAM_CHARON_SDDC_SHADOW
+	bool "Charon SDDC shadow observation on real slots"
+	depends on ZRAM_CHARON_SDDC_EXPERIMENTAL
+	default n
+	help
+	  Allow per-device, pre-initialization opt-in to bounded background
+	  reads of ordinary compressed slots. This is a lifecycle
+	  experiment, not an alternate compressor. It does not share pages,
+	  publish delta records, or change the default compressor.
+
+config ZRAM_CHARON_SWAP_OWNER
+	bool "Charon direct swap accounting provenance probe"
+	depends on ZRAM_CHARON_SDDC_SHADOW && ZRAM=y && MEMCG && SWAP
+	default n
+	help
+	  Count synchronous direct ZRAM writes whose anonymous folio was charged
+	  to an exact live non-root cgroup v2 memory CSS. Requires per-device
+	  shadow opt-in. No identity or page data is exposed; this does not tag
+	  slots, share storage, or modify any compressor or protected layout.
+
+config ZRAM_CHARON_SDDC_ALIAS_FIXTURE
+	bool "Charon disposable ZRAM two-slot Alias fixture"
+	depends on ZRAM=y && ZRAM_CHARON_SDDC_SHADOW && !SWAP
+	default n
+	help
+	  Exercise two references to one real compressed slot allocation.
+	  Requires charon_sddc_alias_test=1 and a closed 16 MiB zram1 with no
+	  backing device. Only build in a disposable guest without Swap.
+	  Does not implement Delta, cross-application sharing or a compressor.
+
+config ZRAM_CHARON_SDDC_DELTA_FIXTURE
+	bool "Charon disposable ZRAM Delta fixture"
+	depends on ZRAM_CHARON_SDDC_ALIAS_FIXTURE && CRYPTO_LZ4KD=y
+	default n
+	help
+	  Exercise a real immutable Delta record in scratch zram1 slot 2.
+	  Uses the independent LZ4KD adapter and a bounded owned workspace.
+	  No Swap, disk backing, automatic sharing, or default change.
+	  At boot, opt in with charon_sddc_alias_test=1. Close the disposable
+	  16 MiB device before using its charon_sddc_delta_fixture attribute.
+	  Leave disabled in production and on devices holding real data.

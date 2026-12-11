@@ -1,0 +1,68 @@
+[
+  {
+    "path": "include/linux/lz4kd.h",
+    "repo": "SukiSU-Ultra/SukiSU_patch",
+    "commit": "4ee085a39e3c95e44c9cac7af040e83bf926e6fa",
+    "blob": "cef922d1e1d4f600f1a2aa1e1a0604955e90d873",
+    "source_path": "other/zram/lz4k/include/linux/lz4kd.h"
+  },
+  {
+    "path": "lib/lz4kd/lz4kd_encode.c",
+    "repo": "SukiSU-Ultra/SukiSU_patch",
+    "commit": "4ee085a39e3c95e44c9cac7af040e83bf926e6fa",
+    "blob": "37ca9243ef042bd4d9566cb2d9bf29129fb1ff81",
+    "source_path": "other/zram/lz4k/lib/lz4kd/lz4kd_encode.c"
+  },
+  {
+    "path": "lib/lz4kd/lz4kd_decode.c",
+    "repo": "SukiSU-Ultra/SukiSU_patch",
+    "commit": "4ee085a39e3c95e44c9cac7af040e83bf926e6fa",
+    "blob": "e3829eaa604982418659021710d6876b70148a30",
+    "source_path": "other/zram/lz4k/lib/lz4kd/lz4kd_decode.c"
+  },
+  {
+    "path": "lib/lz4kd/lz4kd_private.h",
+    "repo": "SukiSU-Ultra/SukiSU_patch",
+    "commit": "4ee085a39e3c95e44c9cac7af040e83bf926e6fa",
+    "blob": "63b62f044ba14d0f6a97ed094022ce21565a26aa",
+    "source_path": "other/zram/lz4k/lib/lz4kd/lz4kd_private.h"
+  },
+  {
+    "path": "lib/lz4kd/lz4kd_encode_private.h",
+    "repo": "SukiSU-Ultra/SukiSU_patch",
+    "commit": "4ee085a39e3c95e44c9cac7af040e83bf926e6fa",
+    "blob": "becb1beeb9d0f6bdbe57dc070068b47020c320f3",
+    "source_path": "other/zram/lz4k/lib/lz4kd/lz4kd_encode_private.h"
+  },
+  {
+    "path": "crypto/lz4kd.c",
+    "repo": "SukiSU-Ultra/SukiSU_patch",
+    "commit": "4ee085a39e3c95e44c9cac7af040e83bf926e6fa",
+    "blob": "2f0ce0d6b202b67f32bd342b44d763c53eaeae68",
+    "source_path": "other/zram/lz4k/crypto/lz4kd.c"
+  },
+  {
+    "path": "Documentation/charon/memory/upstream/kcompressd-6.12-reference.patch",
+    "repo": "firelzrd/Kcompressd-Unofficial",
+    "commit": "3a421686f84bf7fe1d8b12fe7e0db4a6e263abdf",
+    "blob": "74b3ba097b86a90f2b0ed179eed0a910f1e45ffe",
+    "source_path": "patches/stable/0001-linux6.12.44-kcompressd-unofficial-0.5.patch",
+    "state": "unapplied_reference"
+  },
+  {
+    "path": "Documentation/charon/memory/upstream/le9uo-6.15-reference.patch",
+    "repo": "firelzrd/le9uo",
+    "commit": "82c85543dfc4cd4ed3374d21a11d9a0acce0edda",
+    "blob": "4bbd15098d6e13a50773fc561f48fc81541af732",
+    "source_path": "le9uo_patches/stable/base/0001-linux6.15.y-le9uo-1.15.patch",
+    "state": "unapplied_reference"
+  },
+  {
+    "path": "Documentation/charon/memory/upstream/uksm-6.6-reference.patch",
+    "repo": "sroeschus/uksm",
+    "commit": "f9092b8b8c2e67c0081780d4c0ad8c924f8e6768",
+    "blob": "0ba7862589a46401f8bf0994bc835818e1b6956e",
+    "source_path": "v6.x/uksm-v6.6.patch",
+    "state": "unapplied_reference"
+  }
+]

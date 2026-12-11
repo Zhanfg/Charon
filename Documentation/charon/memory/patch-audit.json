@@ -1,0 +1,109 @@
+{
+  "target": "cfbbbcfca2bf5a2855b1acb8e61c5355d63ff64e",
+  "method": "git apply --check on exact source blobs, each patch independently; no changes applied",
+  "source_paths_present": {
+    "Documentation/ABI/testing/sysfs-block-zram": true,
+    "Documentation/admin-guide/blockdev/zram.rst": true,
+    "Documentation/admin-guide/sysctl/vm.rst": true,
+    "drivers/block/zram/zram_drv.c": true,
+    "drivers/block/zram/zram_drv.h": true,
+    "fs/exec.c": true,
+    "fs/proc/meminfo.c": true,
+    "include/linux/ksm.h": true,
+    "include/linux/mm.h": true,
+    "include/linux/mm_types.h": true,
+    "include/linux/mmzone.h": true,
+    "include/linux/pgtable.h": true,
+    "include/linux/swap.h": true,
+    "kernel/fork.c": true,
+    "kernel/sysctl.c": true,
+    "lib/Makefile": true,
+    "mm/Kconfig": true,
+    "mm/Makefile": true,
+    "mm/memory.c": true,
+    "mm/mm_init.c": true,
+    "mm/mmap.c": true,
+    "mm/page_io.c": true,
+    "mm/swap.h": true,
+    "mm/util.c": true,
+    "mm/vmscan.c": true,
+    "mm/vmstat.c": true
+  },
+  "results": [
+    {
+      "patch": "kcompressd-6.12-reference.patch",
+      "sha256": "94f945253d2e5be360abb7f9346fb85902615f5b32433a8b8e69a450e0bcd5b2",
+      "applies_to_exact_branch": false,
+      "diagnostics": [
+        "error: patch failed: include/linux/mmzone.h:23",
+        "error: include/linux/mmzone.h: patch does not apply",
+        "error: patch failed: kernel/sysctl.c:2031",
+        "error: kernel/sysctl.c: patch does not apply",
+        "error: patch failed: mm/page_io.c:25",
+        "error: mm/page_io.c: patch does not apply",
+        "error: patch failed: mm/swap.h:21",
+        "error: mm/swap.h: patch does not apply",
+        "error: patch failed: mm/vmscan.c:7374",
+        "error: mm/vmscan.c: patch does not apply"
+      ]
+    },
+    {
+      "patch": "le9uo-6.15-reference.patch",
+      "sha256": "c26225c5fbcf855f52e2c81c3593f43e310d7a5f94da224dcd1c8207b13fad1f",
+      "applies_to_exact_branch": false,
+      "diagnostics": [
+        "error: patch failed: mm/Kconfig:462",
+        "error: mm/Kconfig: patch does not apply",
+        "error: patch failed: mm/mm_init.c:2733",
+        "error: mm/mm_init.c: patch does not apply",
+        "error: patch failed: mm/util.c:857",
+        "error: mm/util.c: patch does not apply",
+        "error: patch failed: mm/vmscan.c:1147",
+        "error: mm/vmscan.c: patch does not apply"
+      ]
+    },
+    {
+      "patch": "uksm-6.6-reference.patch",
+      "sha256": "124e5e4ebd5cbab5db9f4cd3e5d2b542047749d474d75ddb033eb6103405240c",
+      "applies_to_exact_branch": false,
+      "diagnostics": [
+        "error: patch failed: fs/exec.c:66",
+        "error: fs/exec.c: patch does not apply",
+        "error: patch failed: include/linux/ksm.h:35",
+        "error: include/linux/ksm.h: patch does not apply",
+        "error: patch failed: include/linux/mm_types.h:660",
+        "error: include/linux/mm_types.h: patch does not apply",
+        "error: patch failed: kernel/fork.c:753",
+        "error: kernel/fork.c: patch does not apply",
+        "error: patch failed: mm/memory.c:181",
+        "error: mm/memory.c: patch does not apply",
+        "error: patch failed: mm/mmap.c:45",
+        "error: mm/mmap.c: patch does not apply"
+      ]
+    },
+    {
+      "patch": "ack-compressed-writeback.patch",
+      "sha256": "90426cf6812e93e068367b18a2f43d5046200f5d42dbab5c3801332a99730812",
+      "applies_to_exact_branch": false,
+      "diagnostics": [
+        "error: patch failed: drivers/block/zram/zram_drv.c:58",
+        "error: drivers/block/zram/zram_drv.c: patch does not apply",
+        "error: patch failed: drivers/block/zram/zram_drv.h:128",
+        "error: drivers/block/zram/zram_drv.h: patch does not apply"
+      ]
+    },
+    {
+      "patch": "ack-writeback-compressed-control.patch",
+      "sha256": "ac6d912bfb253fd4afff56222eefcede2ffb29f31c0bb196bc9c38839b91ba3f",
+      "applies_to_exact_branch": false,
+      "diagnostics": [
+        "error: patch failed: Documentation/ABI/testing/sysfs-block-zram:150",
+        "error: Documentation/ABI/testing/sysfs-block-zram: patch does not apply",
+        "error: patch failed: Documentation/admin-guide/blockdev/zram.rst:214",
+        "error: Documentation/admin-guide/blockdev/zram.rst: patch does not apply",
+        "error: patch failed: drivers/block/zram/zram_drv.c:519",
+        "error: drivers/block/zram/zram_drv.c: patch does not apply"
+      ]
+    }
+  ]
+}
